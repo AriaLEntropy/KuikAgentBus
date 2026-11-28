@@ -1,5 +1,7 @@
 package com.kuikagentbus.protocol
 
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -31,6 +33,21 @@ class BusStoreTest {
         assertEquals(1, store.tasks.size)
         assertTrue(store.taskById("acp:claude-code:s1") != null)
         assertNull(store.taskById("unknown:1"))
+    }
+
+    @Test
+    fun snapshotRecentMessagesFillHistoryForLongPolling() {
+        val store = BusStore()
+        val withRecent = snapshot.replace(
+            "\"seq\":5",
+            "\"recentMessages\":[{\"taskId\":\"acp:claude-code:s1\",\"agentId\":\"host-1\",\"revision\":7,\"messages\":[{\"id\":\"m1\",\"role\":\"user\",\"text\":\"hi\"}],\"hasMore\":false,\"fetchedAt\":\"2026-10-24T00:04:00Z\"}],\"seq\":5",
+        )
+        store.applySnapshot(busParse(withRecent))
+
+        assertEquals(1, store.recentMessages.size)
+        assertEquals("acp:claude-code:s1", (store.recentMessages.single()["taskId"] as JsonPrimitive).contentOrNull)
+        assertEquals(1, store.messages("acp:claude-code:s1").size)
+        assertTrue(!store.messagesHasMore("acp:claude-code:s1"))
     }
 
     @Test

@@ -125,13 +125,13 @@ internal data class BusAgentBadge(val label: String, val kind: BusAgentBadgeKind
 /**
  * 状态标签映射
  *
- * 顺序按信息价值排：有 `lastError` 先说"启动失败"（红），其次不可用/停用（灰），
- * 再看连接器状态 error/degraded。全绿时不显示标签
+ * 顺序按需求 FR-5.2：availability 是第一事实，没装就只说「未安装」；
+ * 装了的再分停用、最近错误、降级。全绿时不显示标签
  */
 internal fun busAgentRowBadge(agent: BusHomeAgent): BusAgentBadge? = when {
-    agent.lastError.isNotBlank() -> BusAgentBadge("启动失败", BusAgentBadgeKind.Error)
     !agent.available -> BusAgentBadge("未安装", BusAgentBadgeKind.Muted)
     !agent.enabled -> BusAgentBadge("已停用", BusAgentBadgeKind.Muted)
+    agent.lastError.isNotBlank() -> BusAgentBadge("启动失败", BusAgentBadgeKind.Error)
     agent.status == "error" -> BusAgentBadge("异常", BusAgentBadgeKind.Error)
     agent.status == "degraded" -> BusAgentBadge("需确认", BusAgentBadgeKind.Pending)
     else -> null

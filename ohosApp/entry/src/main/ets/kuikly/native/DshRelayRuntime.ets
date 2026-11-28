@@ -19,6 +19,8 @@ export class DshRelayNativeState {
   relayOrigin: string = '';
   paired: boolean = false;
   generation: number = 0;
+  retryAt: number = 0;
+  upgrade: string = '';
 
   toMap(): Record<string, Object> {
     const map: Record<string, Object> = {};
@@ -31,6 +33,8 @@ export class DshRelayNativeState {
     map['relayOrigin'] = this.relayOrigin;
     map['paired'] = this.paired;
     map['generation'] = this.generation;
+    map['retryAt'] = this.retryAt;
+    map['upgrade'] = this.upgrade;
     return map;
   }
 
@@ -45,6 +49,8 @@ export class DshRelayNativeState {
     next.relayOrigin = typeof patch['relayOrigin'] === 'string' ? patch['relayOrigin'] as string : this.relayOrigin;
     next.paired = typeof patch['paired'] === 'boolean' ? patch['paired'] as boolean : this.paired;
     next.generation = typeof patch['generation'] === 'number' ? patch['generation'] as number : this.generation;
+    next.retryAt = typeof patch['retryAt'] === 'number' ? patch['retryAt'] as number : this.retryAt;
+    next.upgrade = typeof patch['upgrade'] === 'string' ? patch['upgrade'] as string : this.upgrade;
     return next;
   }
 }
@@ -77,6 +83,7 @@ export class DshRelayRuntime {
   private relayOrigin: string = '';
   private hostId: string = '';
   private generation: number = 0;
+  private retryTicket: number = 0;
   private connecting: boolean = false;
   private stopped: boolean = true;
   private state: DshRelayNativeState = new DshRelayNativeState();
@@ -187,15 +194,33 @@ export class DshRelayRuntime {
       return;
     }
     this.stopped = false;
+    this.retryTicket += 1;
+    this.clearReconnect();
     this.dropLoopback('new-connect');
     const paired = this.secrets ? await this.secrets.hasPairing() : false;
-    this.publish(this.idleState('CONNECTING', '正在申请访问票', paired));
+    this.publish(this.idleState('CONNECTING', '正在申请访问票', paired).copy(putAll(
+      ['upgrade', 'retryAt'], ['', 0],
+    )));
+    this.connectInternal();
+  }
+
+  /** FR-4.6：取消退避定时器并立即重连 */
+  retryNow(): void {
+    if (this.stopped || this.state.phase !== 'RECONNECTING') {
+      return;
+    }
+    this.retryTicket += 1;
+    this.clearReconnect();
+    this.publish(this.state.copy(putAll(
+      ['phase', 'message', 'retryAt'], ['CONNECTING', '正在重新连接', 0],
+    )));
     this.connectInternal();
   }
 
   disconnect(): void {
     this.stopped = true;
     this.generation += 1;
+    this.retryTicket += 1;
     this.connecting = false;
     this.clearReconnect();
     this.unregisterNetwork();
@@ -215,6 +240,9 @@ export class DshRelayRuntime {
   }
 
   private async connectInternal(): Promise<void> {
+    if (this.stopped) {
+      return;
+    }
     this.connecting = true;
     const myGeneration = ++this.generation;
     try {
@@ -224,6 +252,9 @@ export class DshRelayRuntime {
       }
       const master = await stored.masterKey();
       const clientToken = await stored.clientToken();
+      if (this.stopped || myGeneration !== this.generation) {
+        return;
+      }
       if (master.length === 0 || clientToken.length === 0) {
         throw new Error('not paired');
       }
@@ -238,7 +269,13 @@ export class DshRelayRuntime {
       await bindNetForIpv4(ticketUrl);
       await logNetworkSnapshot('connect-after-bind');
       const ticketResponse = await postJson(ticketUrl, '{}', clientToken);
+      if (this.stopped || myGeneration !== this.generation) {
+        return;
+      }
       if (ticketResponse.code < 200 || ticketResponse.code >= 300) {
+        if (ticketResponse.code === 412) {
+          this.setHostUpgrade('请升级 App');
+        }
         throw new Error(jsonString(ticketResponse.json, 'error', 'ticket failed'));
       }
       this.accessSessionId = jsonString(ticketResponse.json, 'accessSessionId');
@@ -269,7 +306,9 @@ export class DshRelayRuntime {
         this.scheduleReconnect();
       }
     } finally {
-      this.connecting = false;
+      if (myGeneration === this.generation) {
+        this.connecting = false;
+      }
     }
   }
 
@@ -354,23 +393,28 @@ export class DshRelayRuntime {
     dshLog(`tunnel message type=${type}`);
     if (type === 'server_hello') {
       const payload = jsonObject(msg, 'payload');
-      this.cipher = await DshSealedTunnelCrypto.createClientCipher(
+      const cipher = await DshSealedTunnelCrypto.createClientCipher(
         master,
         this.accessSessionId,
         clientRandomB64,
         jsonString(payload, 'serverRandomB64'),
         jsonString(payload, 'serverProofB64'),
       );
+      if (this.stopped || myGeneration !== this.generation) {
+        return;
+      }
+      this.cipher = cipher;
       await this.startLoopback(myGeneration, origin);
       return;
     }
     if (type === 'sealed') {
       const payload = jsonObject(msg, 'payload');
-      const opened = await this.cipher?.open(new DshSealedPayload(
+      const cipher = this.cipher;
+      const opened = await cipher?.open(new DshSealedPayload(
         jsonString(payload, 'seq'),
         jsonString(payload, 'ciphertextB64'),
       ));
-      if (!opened) {
+      if (!opened || this.stopped || myGeneration !== this.generation || this.cipher !== cipher) {
         return;
       }
       this.loopback?.onInner(
@@ -388,25 +432,38 @@ export class DshRelayRuntime {
   }
 
   private async startLoopback(myGeneration: number, origin: string): Promise<void> {
+    if (this.stopped || myGeneration !== this.generation) {
+      return;
+    }
     this.dropLoopback('replace');
     this.localToken = encodeBase64Url(await DshSealedTunnelCrypto.randomBytes(24));
-    const server = new DshRelayLoopbackServer(this.localToken, (type, payload, channel) => {
-      this.enqueueSend(() => this.sendInner(type, payload, channel));
-    });
+    if (this.stopped || myGeneration !== this.generation) {
+      return;
+    }
+    const serverToken = this.localToken;
+    const server = new DshRelayLoopbackServer(
+      serverToken,
+      (type, payload, channel) => {
+        this.enqueueSend(() => this.sendInner(type, payload, channel));
+      },
+      (status: number, path: string, final: boolean) => {
+        if (this.stopped || myGeneration !== this.generation || this.localToken !== serverToken) {
+          return;
+        }
+        this.handleHostHttpResult(status, path, final);
+      },
+    );
     const port = await server.start();
+    if (this.stopped || myGeneration !== this.generation || this.localToken !== serverToken) {
+      server.stop();
+      return;
+    }
     this.loopback = server;
     dshLog(`loopback listening port=${port}`);
-    this.publish(newState(
-      'READY',
-      '扫码隧道已连接',
-      port,
-      this.localToken,
-      this.hostId,
-      this.hostName,
-      origin,
-      true,
-      myGeneration,
-    ));
+    this.publish(this.state.copy(putAll(
+      ['phase', 'message', 'localPort', 'localToken', 'hostId', 'hostName', 'relayOrigin', 'paired', 'generation'],
+      ['READY', '扫码隧道已连接', port, serverToken, this.hostId, this.hostName, origin, true, myGeneration],
+    )));
   }
 
   private enqueueSend(work: () => Promise<void>): void {
@@ -484,18 +541,41 @@ export class DshRelayRuntime {
     if (this.stopped) {
       return;
     }
+    this.clearReconnect();
+    const ticket = ++this.retryTicket;
+    const retryAt = Date.now() + 2000;
     this.dropLoopback('reconnect');
     this.publish(this.state.copy(putAll(
-      ['phase', 'message', 'localPort', 'localToken'],
-      ['RECONNECTING', '扫码连接重试中', 0, ''],
+      ['phase', 'message', 'localPort', 'localToken', 'retryAt'],
+      ['RECONNECTING', '扫码连接重试中', 0, '', retryAt],
     )));
-    this.clearReconnect();
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = -1;
-      if (!this.stopped && !this.connecting) {
+      if (!this.stopped && ticket === this.retryTicket && !this.connecting) {
         this.connectInternal();
       }
     }, 2000);
+  }
+
+  private setHostUpgrade(message: string): void {
+    this.publish(this.state.copy(putAll(['upgrade'], [message])));
+  }
+
+  private clearHostUpgrade(): void {
+    if (this.state.upgrade.length > 0) {
+      this.publish(this.state.copy(putAll(['upgrade'], [''])));
+    }
+  }
+
+  private handleHostHttpResult(status: number, path: string, final: boolean): void {
+    if (!final || !path.startsWith('/bus/snapshot')) {
+      return;
+    }
+    if (status === 412) {
+      this.setHostUpgrade('请升级 App');
+    } else if (status === 200) {
+      this.clearHostUpgrade();
+    }
   }
 
   private clearReconnect(): void {
@@ -518,7 +598,11 @@ export class DshRelayRuntime {
           this.state.phase !== 'CONNECTING' &&
           this.state.phase !== 'HANDSHAKING' &&
           !this.connecting) {
-          this.connectInternal();
+          if (this.state.phase === 'RECONNECTING') {
+            this.retryNow();
+          } else {
+            this.connectInternal();
+          }
         }
       });
       net.register((err: BusinessError) => {
@@ -559,7 +643,7 @@ export class DshRelayRuntime {
   }
 
   private idleState(phase: string, message: string, paired?: boolean, generation?: number): DshRelayNativeState {
-    return newState(
+    const next = newState(
       phase,
       message,
       0,
@@ -570,6 +654,9 @@ export class DshRelayRuntime {
       paired !== undefined ? paired : this.state.paired,
       generation !== undefined ? generation : this.generation,
     );
+    next.retryAt = phase === 'RECONNECTING' ? this.state.retryAt : 0;
+    next.upgrade = this.state.upgrade;
+    return next;
   }
 
   private publish(next: DshRelayNativeState): void {

@@ -18,6 +18,8 @@ data class DshRelayState(
     val clientId: String = "",
     val paired: Boolean = false,
     val generation: Long = 0,
+    val retryAt: Long = 0L,
+    val upgrade: String = "",
 )
 
 data class DshBusCommandAck(
@@ -84,6 +86,10 @@ class DshRelayModule : Module() {
 
     fun connect(onState: (DshRelayState) -> Unit) {
         toNative(true, "connect", null, { value -> onState(value.toRelayState()) }, false)
+    }
+
+    fun retryNow() {
+        toNative(false, "retryNow", null, null, false)
     }
 
     fun disconnect() {
@@ -264,9 +270,12 @@ class DshRelayModule : Module() {
         }, false)
     }
 
-    /** 读取某任务通过 `taskMessages` 事件缓存下来的消息 JSON。 */
-    fun busTaskMessages(taskId: String): String? {
-        val params = JSONObject().apply { put("taskId", taskId) }
+    /** 读取某任务通过 `taskMessages` 事件缓存下来的消息 JSON；身份不符时由原生层返回空。 */
+    fun busTaskMessages(agentId: String, taskId: String): String? {
+        val params = JSONObject().apply {
+            put("agentId", agentId)
+            put("taskId", taskId)
+        }
         val raw = toNative(false, "busTaskMessages", params.toString(), null, true).toString()
         return runCatching { JSONObject(raw).optString("json") }
             .getOrNull()
@@ -314,5 +323,7 @@ private fun JSONObject?.toRelayState(): DshRelayState {
         clientId = value.optString("clientId"),
         paired = value.optBoolean("paired"),
         generation = value.optLong("generation"),
+        retryAt = value.optLong("retryAt"),
+        upgrade = value.optString("upgrade"),
     )
 }

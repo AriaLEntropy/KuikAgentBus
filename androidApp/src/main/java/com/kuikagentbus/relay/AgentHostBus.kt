@@ -6,9 +6,13 @@ import android.util.Log
 import com.kuikagentbus.protocol.BusChannel
 import com.kuikagentbus.protocol.BusArtifactEntry
 import com.kuikagentbus.protocol.BusStore
+import com.kuikagentbus.protocol.BusTaskMessageCacheEntry
 import com.kuikagentbus.protocol.busArtifactEviction
 import com.kuikagentbus.protocol.busArtifactFileName
 import com.kuikagentbus.protocol.busArtifactIdUsable
+import com.kuikagentbus.protocol.busTaskMessageCacheEntry
+import com.kuikagentbus.protocol.busTaskMessageCacheEntries
+import com.kuikagentbus.protocol.busTaskMessageCacheJson
 import com.kuikagentbus.protocol.busUploadContentTypeAllowed
 import com.kuikagentbus.protocol.busUploadFileTypeAllowed
 import com.kuikagentbus.protocol.busUploadSizeAllowed
@@ -32,9 +36,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import android.system.Os
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * After the existing tunnel is up, ask /bus/describe. A 404 keeps the current plugin path.
@@ -42,9 +49,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 internal object AgentHostBus {
     private const val TAG = "AgentHostBus"
+    private const val MAX_TASK_MESSAGE_CACHE_ENTRIES = 400
+    private const val MAX_TASK_MESSAGE_CACHE_BYTES = 8L * 1024L * 1024L
 
     @Volatile
     private var latestHomeJson: String? = null
+
+    private val homeGeneration = AtomicLong(0L)
 
     @Volatile
     private var latestHostKind: String = ""
@@ -58,9 +69,12 @@ internal object AgentHostBus {
     @Volatile
     private var appContext: Context? = null
 
-    /** taskId -> host `taskMessages` payload JSON, updated from /bus/ws events. */
-    @Volatile
-    private var messagesByTask: Map<String, String> = emptyMap()
+    /** taskId -> 带 task 级单调 revision 的 host `taskMessages` 缓存。 */
+    private val messagesLock = Any()
+    private var messagesByTask: Map<String, BusTaskMessageCacheEntry> = emptyMap()
+    private var messagesHostId = ""
+    private var messageCacheContext: Context? = null
+    private val forgottenMessageHosts = mutableSetOf<String>()
 
     /** busSkillListKey -> latest `skillList` payload JSON. */
     @Volatile
@@ -74,7 +88,115 @@ internal object AgentHostBus {
 
     fun busHostKind(): String = latestHostKind
 
-    fun taskMessagesJson(taskId: String): String? = messagesByTask[taskId]
+    fun taskMessagesJson(taskId: String, agentId: String): String? = synchronized(messagesLock) {
+        messagesByTask[taskId]
+            ?.takeIf { it.taskId == taskId && it.agentId == agentId }
+            ?.json
+    }
+
+    fun attachTaskMessageCache(context: Context, hostId: String) {
+        val app = context.applicationContext
+        synchronized(messagesLock) {
+            messageCacheContext = app
+        }
+        retainTaskMessagesForHost(hostId)
+    }
+
+    private fun retainTaskMessagesForHost(hostId: String) {
+        if (hostId.isBlank()) return
+        synchronized(messagesLock) {
+            forgottenMessageHosts.remove(hostId)
+            if (messagesHostId == hostId) return
+        }
+        val context = synchronized(messagesLock) { messageCacheContext } ?: return
+        val loaded = runCatching {
+            taskMessageCacheFile(context, hostId).takeIf { it.exists() }?.let { file ->
+                if (file.length() <= MAX_TASK_MESSAGE_CACHE_BYTES) {
+                    busTaskMessageCacheEntries(hostId, file.readText())
+                } else {
+                    emptyList()
+                }
+            }.orEmpty()
+        }.getOrDefault(emptyList())
+        synchronized(messagesLock) {
+            if (messageCacheContext === context && messagesHostId != hostId && hostId !in forgottenMessageHosts) {
+                messagesByTask = loaded.associateBy { it.taskId }
+            }
+            if (hostId !in forgottenMessageHosts) messagesHostId = hostId
+        }
+    }
+
+    private fun acceptTaskMessages(taskId: String, expectedAgentId: String, payload: JsonObject) {
+        synchronized(messagesLock) {
+            if (messagesHostId.isNotBlank() && messagesHostId in forgottenMessageHosts) return
+            // 校验 revision 与替换缓存必须同一个临界区，避免并发事件覆盖新 revision
+            val accepted = busTaskMessageCacheEntry(
+                current = messagesByTask[taskId],
+                taskId = taskId,
+                expectedAgentId = expectedAgentId,
+                payloadJson = payload.toString(),
+            ) ?: return
+            messagesByTask = (messagesByTask - taskId + (taskId to accepted)).toList()
+                .takeLast(MAX_TASK_MESSAGE_CACHE_ENTRIES)
+                .toMap()
+            persistTaskMessagesLocked()
+        }
+    }
+
+    private fun removeTaskMessage(taskId: String) {
+        synchronized(messagesLock) {
+            if (taskId !in messagesByTask) return
+            messagesByTask = messagesByTask - taskId
+            persistTaskMessagesLocked()
+        }
+    }
+
+    private fun acceptRecentTaskMessages(store: BusStore) {
+        store.recentMessages.forEach { payload ->
+            val taskId = payload.string("taskId").orEmpty()
+            val expectedAgentId = store.taskById(taskId)?.string("agentId")
+            if (expectedAgentId.isNullOrBlank()) return@forEach
+            acceptTaskMessages(taskId, expectedAgentId, payload)
+        }
+    }
+
+    private fun persistTaskMessagesLocked() {
+        val context = messageCacheContext ?: return
+        val hostId = messagesHostId
+        if (hostId.isBlank()) return
+        runCatching {
+            val file = taskMessageCacheFile(context, hostId)
+            file.parentFile?.mkdirs()
+            val temporary = File(file.parentFile, "${file.name}.tmp")
+            temporary.writeText(busTaskMessageCacheJson(hostId, messagesByTask.values.toList()))
+            Os.rename(temporary.path, file.path)
+        }.onFailure { temporaryCleanup(context, hostId) }
+    }
+
+    private fun temporaryCleanup(context: Context, hostId: String) {
+        val file = taskMessageCacheFile(context, hostId)
+        runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
+    }
+
+    private fun taskMessageCacheFile(context: Context, hostId: String): File {
+        val digest = MessageDigest.getInstance("SHA-256").digest(hostId.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        return File(File(context.filesDir, "bus-task-messages"), "$digest.json")
+    }
+
+    fun forgetTaskMessages(hostId: String) {
+        if (hostId.isBlank()) return
+        synchronized(messagesLock) {
+            forgottenMessageHosts += hostId
+            if (messagesHostId == hostId) messagesByTask = emptyMap()
+            val context = messageCacheContext
+            if (context != null) {
+                val file = taskMessageCacheFile(context, hostId)
+                runCatching { file.delete() }
+                runCatching { File(file.parentFile, "${file.name}.tmp").delete() }
+            }
+        }
+    }
 
     fun skillListJson(key: String): String? = skillListsByKey[key]
 
@@ -82,13 +204,13 @@ internal object AgentHostBus {
 
     /** Clear cached snapshot/commands when the relay is disconnected or forgotten. */
     fun clear() {
+        homeGeneration.incrementAndGet()
         latestHomeJson = null
         latestHostKind = ""
         commandPort = 0
         commandToken = ""
         appContext = null
         BusNotifyCenter.clear()
-        messagesByTask = emptyMap()
         skillListsByKey = emptyMap()
         skillContentsById = emptyMap()
     }
@@ -185,17 +307,20 @@ internal object AgentHostBus {
     fun start(
         port: Int,
         token: String,
+        hostId: String,
         notes: DshRelaySecrets,
         context: Context?,
         stillCurrent: () -> Boolean,
     ) {
+        if (!stillCurrent()) return
+        val myHomeGeneration = homeGeneration.incrementAndGet()
         latestHomeJson = null
         latestHostKind = ""
         commandPort = port
         commandToken = token
         appContext = context
         BusNotifyCenter.clear()
-        messagesByTask = emptyMap()
+        if (context != null) attachTaskMessageCache(context, hostId) else retainTaskMessagesForHost(hostId)
         skillListsByKey = emptyMap()
         skillContentsById = emptyMap()
         val describeClient = OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build()
@@ -218,6 +343,7 @@ internal object AgentHostBus {
         if (decision !is DescribeDecision.AgentHost || !stillCurrent()) return
         if (!busVersionAtLeast(decision.protocolVersion)) {
             Log.w(TAG, "请升级电脑端程序 protocolVersion=${decision.protocolVersion}")
+            DshRelayManager.setHostUpgrade("请升级电脑端程序")
             notes.saveBus(BusNote("agent-host", decision.agentId, decision.protocolVersion, decision.forwardsDsh, saved?.seq ?: -1))
             return
         }
@@ -242,14 +368,14 @@ internal object AgentHostBus {
         }
         while (current()) {
             if (sync.channel == BusChannel.WebSocket) {
-                if (!readSocket(socketClient, port, token, sync, notes, note, homeStore, current)) sync.onHandshakeFailure()
+                if (!readSocket(socketClient, port, token, sync, notes, note, homeStore, retired, myHomeGeneration, current)) sync.onHandshakeFailure()
             } else {
                 val body = get(pollClient, port, token, sync.pollPath())
+                if (!current()) return
                 if (body != null) {
                     logSnapshot(notes, note, sync.onSnapshotResponse(body))
-                    applySnapshotBody(homeStore, body)
+                    applySnapshotBody(homeStore, body, retired, myHomeGeneration)
                 }
-                if (!current()) return
                 Thread.sleep(1_000)
                 sync.onPollTick(1_000)
             }
@@ -273,9 +399,13 @@ internal object AgentHostBus {
             }
             is DescribeDecision.AgentHost -> {
                 if (!busVersionAtLeast(fresh.protocolVersion)) {
-                    Log.w(TAG, "请升级电脑端程序 protocolVersion=${fresh.protocolVersion}")
-                    notes.saveBus(BusNote("agent-host", fresh.agentId, fresh.protocolVersion, fresh.forwardsDsh, sync.seq))
-                    retired.set(true)
+                    synchronized(retired) {
+                        if (retired.get()) return
+                        Log.w(TAG, "请升级电脑端程序 protocolVersion=${fresh.protocolVersion}")
+                        DshRelayManager.setHostUpgrade("请升级电脑端程序")
+                        notes.saveBus(BusNote("agent-host", fresh.agentId, fresh.protocolVersion, fresh.forwardsDsh, sync.seq))
+                        retired.set(true)
+                    }
                     return
                 }
                 sync.bind(fresh.agentId)
@@ -321,6 +451,8 @@ internal object AgentHostBus {
         notes: DshRelaySecrets,
         note: AtomicReference<BusNote>,
         homeStore: BusStore,
+        retired: AtomicBoolean,
+        homeGeneration: Long,
         stillCurrent: () -> Boolean,
     ): Boolean {
         val request = Request.Builder()
@@ -331,12 +463,14 @@ internal object AgentHostBus {
         val failed = AtomicBoolean(false)
         val socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (response.code == 412) DshRelayManager.setHostUpgrade("请升级 App")
                 opened.set(true)
                 sync.onHandshakeOpen()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                applySocketFrame(homeStore, text)
+                if (!stillCurrent()) return
+                applySocketFrame(homeStore, text, retired, homeGeneration)
                 logSnapshot(notes, note, sync.onSocketFrame(text))
             }
 
@@ -345,6 +479,7 @@ internal object AgentHostBus {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (response?.code == 412) DshRelayManager.setHostUpgrade("请升级 App")
                 failed.set(true)
             }
         })
@@ -360,30 +495,36 @@ internal object AgentHostBus {
         return opened.get() && !failed.get()
     }
 
-    private fun applySnapshotBody(store: BusStore, body: String) {
+    private fun applySnapshotBody(store: BusStore, body: String, retired: AtomicBoolean, homeGeneration: Long) {
         runCatching {
-            store.applySnapshot(busParse(body))
-            latestHomeJson = store.snapshotJson()
+            if (store.applySnapshot(busParse(body)) == null) return@runCatching
+            synchronized(retired) {
+                if (retired.get() || this.homeGeneration.get() != homeGeneration) return@runCatching
+                acceptRecentTaskMessages(store)
+                latestHomeJson = store.snapshotJson()
+                DshRelayManager.clearHostUpgrade()
+            }
         }
     }
 
-    private fun applySocketFrame(store: BusStore, text: String) {
+    private fun applySocketFrame(store: BusStore, text: String, retired: AtomicBoolean, homeGeneration: Long) {
         runCatching {
             val frame = busParse(text).jsonObject
+            var appliedSnapshot = false
             when ((frame["type"] as? JsonPrimitive)?.contentOrNull) {
-                "snapshot" -> frame["snapshot"]?.let { store.applySnapshot(it) }
+                "snapshot" -> {
+                    val snapshot = frame["snapshot"] ?: return@runCatching
+                    if (store.applySnapshot(snapshot) == null) return@runCatching
+                    appliedSnapshot = true
+                    acceptRecentTaskMessages(store)
+                }
                 "event" -> {
                     val event = frame["event"] as? JsonObject
                     if (event != null) {
                         store.applyEvent(event)
                         when (event.string("kind")) {
-                            "taskMessages" -> {
-                                val payload = event["taskMessages"] as? JsonObject
-                                val taskId = payload?.string("taskId").orEmpty()
-                                if (taskId.isNotEmpty()) {
-                                    messagesByTask = messagesByTask + (taskId to payload.toString())
-                                }
-                            }
+                            "taskMessages" -> acceptRecentTaskMessages(store)
+                            "taskRemoved" -> event.string("taskId")?.let(::removeTaskMessage)
                             "skillList" -> {
                                 val payload = event["skillList"] as? JsonObject
                                 if (payload != null) {
@@ -411,7 +552,11 @@ internal object AgentHostBus {
                     }
                 }
             }
-            latestHomeJson = store.snapshotJson()
+            synchronized(retired) {
+                if (retired.get() || this.homeGeneration.get() != homeGeneration) return@runCatching
+                latestHomeJson = store.snapshotJson()
+                if (appliedSnapshot) DshRelayManager.clearHostUpgrade()
+            }
         }
     }
 
@@ -435,7 +580,9 @@ internal object AgentHostBus {
             .url("http://127.0.0.1:$port$path")
             .header("Authorization", "Bearer $token")
             .build()
-        return client.newCall(request).execute()
+        val response = client.newCall(request).execute()
+        if (response.code == 412) DshRelayManager.setHostUpgrade("请升级 App")
+        return response
     }
 
     /**

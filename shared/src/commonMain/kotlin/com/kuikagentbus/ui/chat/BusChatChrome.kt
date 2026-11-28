@@ -2,6 +2,7 @@ package com.kuikagentbus.ui.chat
 
 import com.tencent.kuikly.core.base.*
 import com.tencent.kuikly.core.base.attr.ImageUri
+import com.tencent.kuikly.core.directives.vbind
 import com.tencent.kuikly.core.directives.vif
 import com.tencent.kuikly.core.layout.FlexPositionType
 import com.tencent.kuikly.core.views.Image
@@ -39,10 +40,11 @@ internal fun ViewContainer<*, *>.BusChatHeaderGlow(palette: BusChatPalette) {
 /**
  * 顶栏一行：返回 · 标题/元信息 · 三点菜单
  *
- * 固定 42 高（4 上边距 + 38 钮），标题与元信息都在这 38 里排版
+ * 内容固定 42 高（4 上边距 + 38 钮），顶部再补安全区
  */
 internal fun ViewContainer<*, *>.BusChatHeader(
     palette: BusChatPalette,
+    topInset: Float,
     title: () -> String,
     hostName: () -> String,
     projectName: () -> String,
@@ -54,18 +56,33 @@ internal fun ViewContainer<*, *>.BusChatHeader(
     onMenu: () -> Unit,
     onAgentTap: () -> Unit,
 ) {
+    val headerHeight = topInset + BusChatTokens.headerHeight
+    val headerStops = if (topInset > 0f) {
+        arrayOf(
+            ColorStop(palette.glassTop, 0f),
+            ColorStop(palette.glassTop, topInset / headerHeight),
+            ColorStop(palette.glassBase, 1f),
+        )
+    } else {
+        arrayOf(
+            ColorStop(palette.glassTop, 0f),
+            ColorStop(palette.glassBase, 1f),
+        )
+    }
     View {
         attr {
             positionType(FlexPositionType.ABSOLUTE)
             top(busChatPx(0f))
             left(busChatPx(0f))
             right(busChatPx(0f))
-            height(busChatPx(42f))
+            height(headerHeight)
+            // 状态栏保留淡紫，顶栏再不透明地化到原玻璃色，正文不能从标题后面透出来
+            backgroundLinearGradient(Direction.TO_BOTTOM, *headerStops)
             flexDirectionRow()
             alignItemsFlexStart()
             paddingLeft(BusChatTokens.pageSide)
             paddingRight(BusChatTokens.pageSide)
-            paddingTop(BusChatTokens.navTop)
+            paddingTop(topInset + BusChatTokens.navTop)
             opacity(if (dimmed()) 0.4f else 1f)
             touchEnable(!dimmed())
         }
@@ -381,53 +398,36 @@ private fun ViewContainer<*, *>.BusChatMenuItem(
 }
 
 /**
- * 滚动后的顶栏玻璃板
+ * 顶栏下方渐隐
  *
- * 稿子 `.phone.floatnav .nav` 是「一层渐变 × 一条 mask-image」叠出来的：
- *   background: linear-gradient(180deg, rgba(243,243,246,.9) 0%, .72 46%, .42 70%, .16 88%, 0 100%)
- *   mask-image: linear-gradient(180deg, #000 0, #000 56px, rgba(0,0,0,.62) 78px,
- *                                              rgba(0,0,0,.26) 96px, rgba(0,0,0,.07) 110px, transparent 120px)
- * 元素高 42（顶栏）+ 52（padding-bottom）= 94，mask 在 94 处还没走完（约 .29）。
- * Kuikly 没有 mask-image，所以把两者逐点相乘成一条渐变——原来只搬了渐变那一半，
- * 尾巴比稿子硬，滚起来就是突兀的一层雾。合成结果（px → α，括号里是占 94 的比例）：
- *   0(.00)→.90 · 22(.23)→.81 · 43(.46)→.72 · 56(.60)→.55 · 66(.70)→.42
- *   70(.74)→.27 · 78(.83)→.14 · 83(.88)→.08 · 90(.96)→.01 · 94(1.0)→0
- * 顶栏那 42 高保持 .9 左右（正文从它下面穿过时该被压住），后面 52 高一路化到零。
- * Kuikly 没有 backdrop blur，底色带 alpha 近似，边缘不留硬线。
+ * 与主页相同的四档节奏，前 24% 保持实底，46% 处仍保留 94% 不透明度
+ * 起点沿用顶栏底色，交界不会出现色差硬边；空会话也保留这层
  */
 internal fun ViewContainer<*, *>.BusChatGlassBackdrop(
     palette: BusChatPalette,
-    visible: () -> Boolean,
+    top: Float,
 ) {
     val glass = palette.glassBase
     View {
         attr {
             positionType(FlexPositionType.ABSOLUTE)
-            top(busChatPx(0f))
+            this.top(top)
             left(busChatPx(0f))
             right(busChatPx(0f))
             height(BusChatTokens.glassHeight)
             touchEnable(false)
-            opacity(if (visible()) 1f else 0f)
-            animation(Animation.easeInOut(0.18f), if (visible()) 1f else 0f)
             backgroundLinearGradient(
                 Direction.TO_BOTTOM,
-                ColorStop(glass.opacity(0.90f), 0f),
-                ColorStop(glass.opacity(0.81f), 0.23f),
-                ColorStop(glass.opacity(0.72f), 0.46f),
-                ColorStop(glass.opacity(0.55f), 0.60f),
-                ColorStop(glass.opacity(0.42f), 0.70f),
-                ColorStop(glass.opacity(0.27f), 0.74f),
-                ColorStop(glass.opacity(0.14f), 0.83f),
-                ColorStop(glass.opacity(0.08f), 0.88f),
-                ColorStop(glass.opacity(0.01f), 0.96f),
+                ColorStop(glass.opacity(1f), 0f),
+                ColorStop(glass.opacity(1f), 0.24f),
+                ColorStop(glass.opacity(0.94f), 0.46f),
                 ColorStop(glass.opacity(0f), 1f),
             )
         }
     }
 }
 
-/** 消息区底部 44px 反方向淡出，最后一行不硬撞输入胶囊 */
+/** 消息区底部反向渐隐，三段色标与主页一致，避免末尾突然糊死 */
 internal fun ViewContainer<*, *>.BusChatBottomFade(palette: BusChatPalette) {
     View {
         attr {
@@ -437,14 +437,11 @@ internal fun ViewContainer<*, *>.BusChatBottomFade(palette: BusChatPalette) {
             bottom(busChatPx(0f))
             height(BusChatTokens.bottomFade)
             touchEnable(false)
-            // 对应 HTML mask: 44px 处 alpha 1 → 26px 处 .62 → 10px 处 .28 → 0
-            // 叠加层用相反的 alpha: 0 → .38 → .72 → 1
             backgroundLinearGradient(
-                Direction.TO_BOTTOM,
-                ColorStop(palette.fade0, 0f),
-                ColorStop(palette.fade38, 0.41f),
-                ColorStop(palette.fade64, 0.773f),
-                ColorStop(palette.fade100, 1f),
+                Direction.TO_TOP,
+                ColorStop(palette.fade100, 0f),
+                ColorStop(palette.fade100.opacity(0.55f), 0.45f),
+                ColorStop(palette.fade0, 1f),
             )
         }
     }

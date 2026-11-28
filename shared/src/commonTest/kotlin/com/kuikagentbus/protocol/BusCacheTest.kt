@@ -145,19 +145,21 @@ class BusCacheTest {
     fun removingComputerClearsBusAndDshRelayScopesOnly() {
         val store = RecordingStore()
         store.busCache["bus:host-a"] = "bus-a"
+        store.busCache["bus:hidden:host-a"] = "hidden-a"
         store.busCache["bus:host-b"] = "bus-b"
         store.busCache["relay:host-b"] = "dsh-b"
 
         DshLocalBusSnapshotCache(store).clearHost("host-a")
 
         assertNull(store.busCache["bus:host-a"])
+        assertNull(store.busCache["bus:hidden:host-a"])
         assertEquals("bus-b", store.busCache["bus:host-b"])
         assertEquals("dsh-b", store.busCache["relay:host-b"])
         assertEquals(listOf("relay:host-a"), store.clearedScopes)
     }
 
     @Test
-    fun hostScopesCoverBusAndDshRelayOnly() {
-        assertEquals(listOf("bus:host-a", "relay:host-a"), BusCacheScope.hostScopes("host-a"))
+    fun hostScopesCoverBusHiddenBaselinesAndDshRelay() {
+        assertEquals(listOf("bus:host-a", "bus:hidden:host-a", "relay:host-a"), BusCacheScope.hostScopes("host-a"))
     }
 }

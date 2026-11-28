@@ -2,13 +2,14 @@ package com.kuikagentbus.ui.home
 
 import com.kuikagentbus.protocol.BusStore
 import com.kuikagentbus.protocol.busParse
-import kotlin.system.measureTimeMillis
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.time.TimeSource
+import kotlin.time.DurationUnit
 
 class BusHomeModelTest {
     @Test
@@ -93,6 +94,23 @@ class BusHomeModelTest {
     }
 
     @Test
+    fun outsideProjectWinsEvenWhenSnapshotHasProjectPath() {
+        val snapshot = """
+            {"agents":[{"agentId":"host-1","name":"pc","platform":"windows","online":true,"lastSeenAt":"","appVersion":"","connectors":[]}],
+             "tasks":[{"id":"codex:s1","agentId":"host-1","source":"codex","title":"t","outsideProject":true,
+             "projectPath":"C:/stale/path","projectName":"stale","status":"completed","origin":"watch",
+             "controllable":true,"startedAt":"","updatedAt":"2026-11-01T00:00:00Z"}],
+             "projects":[],"recentResults":[],"seq":1,"generatedAt":""}
+        """.trimIndent()
+        val store = BusStore()
+        assertNotNull(store.applySnapshot(busParse(snapshot)))
+        val group = store.toHomeView().projectGroups("").single()
+        assertEquals("不在项目中", group.name)
+        assertEquals("", group.path)
+        assertEquals("stale", group.tasks.single().project)
+    }
+
+    @Test
     fun projectGroupsFollowProjectOrderAndAgentFilter() {
         val view = previewBusHomeView()
 
@@ -104,6 +122,30 @@ class BusHomeModelTest {
         assertEquals(1, codex.size)
         assertEquals("agentbus", codex.single().name)
         assertEquals("重构 Bus 缓存层", codex.single().tasks.single().title)
+    }
+
+    @Test
+    fun projectGroupsPutOutsideLastAndSortInsideByUpdatedAt() {
+        fun task(id: String, projectKey: String, updatedAt: String, pending: Boolean = false) =
+            previewBusHomeView().tasks.first().copy(
+                id = id,
+                projectKey = projectKey,
+                project = projectKey,
+                updatedAt = updatedAt,
+                pending = pending,
+                status = if (pending) "waitingApproval" else "completed",
+            )
+        val view = previewBusHomeView().copy(
+            tasks = listOf(
+                task("outside-new", "outside:", "2026-11-27T00:00:00Z"),
+                task("normal-old", "/work/a", "2026-11-01T00:00:00Z", pending = true),
+                task("normal-new", "/work/a", "2026-11-20T00:00:00Z"),
+            ),
+        )
+        val groups = view.projectGroups(emptySet())
+        assertEquals(listOf("/work/a", "outside:"), groups.map { it.key })
+        assertEquals(listOf("normal-new", "normal-old"), groups.first().tasks.map { it.id })
+        assertEquals(view.tasks.size, groups.sumOf { it.tasks.size })
     }
 
     @Test
@@ -158,13 +200,13 @@ class BusHomeModelTest {
 
         var groups = emptyList<BusHomeProjectGroup>()
         var rows = emptyList<BusHomeProjectRow>()
-        val elapsed = measureTimeMillis {
-            repeat(5) {
-                val view = store.toHomeView()
-                groups = view.projectGroups("")
-                rows = busHomeProjectRows(groups, collapsed = emptySet())
-            }
+        val started = TimeSource.Monotonic.markNow()
+        repeat(5) {
+            val view = store.toHomeView()
+            groups = view.projectGroups("")
+            rows = busHomeProjectRows(groups, collapsed = emptySet())
         }
+        val elapsed = started.elapsedNow().toLong(DurationUnit.MILLISECONDS)
         assertEquals(400, groups.sumOf { it.tasks.size })
         assertEquals(20, groups.size)
         assertEquals(400 + 20, rows.size)

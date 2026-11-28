@@ -5,6 +5,7 @@ import Foundation
 final class DshRelayLoopbackServer {
     private let token: String
     private let sendInner: (String, [String: Any], String) -> Void
+    private let onHttpResult: ((Int, String, Bool) -> Void)?
     private let httpLimit = DshAtomicInt()
     private let wsLimit = DshAtomicInt()
     private var httpWaiters: [String: DshWaiter] = [:]
@@ -16,9 +17,14 @@ final class DshRelayLoopbackServer {
     private var stopped = false
     private var acceptThread: Thread?
 
-    init(token: String, sendInner: @escaping (String, [String: Any], String) -> Void) {
+    init(
+        token: String,
+        sendInner: @escaping (String, [String: Any], String) -> Void,
+        onHttpResult: ((Int, String, Bool) -> Void)? = nil
+    ) {
         self.token = token
         self.sendInner = sendInner
+        self.onHttpResult = onHttpResult
     }
 
     func start() throws -> Int {
@@ -179,10 +185,13 @@ final class DshRelayLoopbackServer {
             channel
         )
         var headerWritten = false
+        var responseStatus = 200
         while true {
             guard let part = queue.poll(timeout: 120) else { break }
             if !headerWritten {
                 let status = intValue(part["status"], fallback: 200)
+                responseStatus = status
+                onHttpResult?(status, path, false)
                 writeRaw(fd, "HTTP/1.1 \(status) OK\r\n")
                 writeRaw(fd, "Transfer-Encoding: chunked\r\nConnection: close\r\n")
                 if let responseHeaders = part["headers"] as? [String: Any] {
@@ -203,6 +212,7 @@ final class DshRelayLoopbackServer {
                 writeRaw(fd, "\r\n")
             }
             if boolValue(part["final"]) {
+                onHttpResult?(responseStatus, path, true)
                 writeRaw(fd, "0\r\n\r\n")
                 break
             }

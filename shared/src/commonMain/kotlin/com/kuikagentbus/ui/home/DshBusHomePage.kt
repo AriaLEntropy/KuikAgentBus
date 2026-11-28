@@ -8,20 +8,28 @@ import com.kuikagentbus.protocol.BUS_RESTART_CONNECTOR_CONFIRM_MESSAGE
 import com.kuikagentbus.protocol.BUS_RESTART_CONNECTOR_CONFIRM_TITLE
 import com.kuikagentbus.protocol.BusCache
 import com.kuikagentbus.protocol.BusCacheScope
-import com.kuikagentbus.protocol.BusCommand
 import com.kuikagentbus.protocol.BusCommandAck
 import com.kuikagentbus.protocol.BusCommandSender
 import com.kuikagentbus.protocol.BusCommandTransport
 import com.kuikagentbus.protocol.BusCommands
+import com.kuikagentbus.protocol.BusLocalHiddenTasks
+import com.kuikagentbus.protocol.BusLocalTaskVersion
 import com.kuikagentbus.protocol.BusSendResult
 import com.kuikagentbus.protocol.BusStore
 import com.kuikagentbus.protocol.DshLocalBusSnapshotCache
+import com.kuikagentbus.protocol.BusRetryCommand
+import com.kuikagentbus.protocol.BusRetryCommandDecision
 import com.kuikagentbus.protocol.busConnectorTarget
 import com.kuikagentbus.protocol.busCanRestartConnector
+import com.kuikagentbus.protocol.busHomeHiddenHostId
+import com.kuikagentbus.protocol.busHomeKnownHostId
+import com.kuikagentbus.protocol.busHomeSnapshotUsable
 import com.kuikagentbus.protocol.busParse
+import com.kuikagentbus.protocol.busRetryCommandDecision
 import com.kuikagentbus.text.BusPlainText
 import com.kuikagentbus.data.connection.DshRelayModule
 import com.kuikagentbus.data.connection.DshRelayPhase
+import com.kuikagentbus.data.connection.DshRelayState
 import com.kuikagentbus.data.connection.supportsRelayBridge
 import com.kuikagentbus.data.host.DshConnectionMode
 import com.kuikagentbus.data.models.DshSettingsChoice
@@ -29,10 +37,14 @@ import com.kuikagentbus.data.session.DshRelayProfile
 import com.kuikagentbus.data.session.DshSessionScope
 import com.kuikagentbus.data.storage.DshLocalStore
 import com.kuikagentbus.data.storage.createDshLocalStore
+import com.kuikagentbus.platform.currentTimeMillis
 import com.kuikagentbus.theme.DshColorTokens
 import com.kuikagentbus.theme.DshThemeManager
 import com.kuikagentbus.theme.DshThemeMode
-import com.kuikagentbus.ui.chat.BusChatLocalHidden
+import com.kuikagentbus.ui.chat.BusChatRemoveUndo
+import com.kuikagentbus.ui.chat.BusChatRemoveUndoAction
+import com.kuikagentbus.ui.chat.busChatModelEffortSelection
+import com.kuikagentbus.ui.chat.busChatModelSelectionAvailable
 import com.kuikagentbus.ui.dshTopInset
 import com.kuikagentbus.ui.rendering.DshBottomSheet
 import com.kuikagentbus.ui.rendering.DshSheetDetent
@@ -98,6 +110,7 @@ internal class DshBusHomePage : BasePager() {
 
     private var showDeviceSheet by observable(false)
     private var showSettings by observable(false)
+    private var showLicenses by observable(false)
     private var showThemePicker by observable(false)
     private var showRenameComputer by observable(false)
     private var showRemoveComputer by observable(false)
@@ -145,14 +158,21 @@ internal class DshBusHomePage : BasePager() {
     // ---------- 审批视图状态（渲染层只读，改由这里负责） ----------
     private var approvalFilter by observable(BUS_APPROVAL_FILTER_ALL)
     private var approvalAnswered by observable(emptyMap<String, Boolean>())
+    private var approvalStates by observable(emptyMap<String, BusApprovalRequestState>())
+    private var approvalCatalog by observable(emptyMap<String, BusApprovalItem>())
+    private var approvalExpandedDetails by observable(emptySet<String>())
     private var approvalSelection by observable(emptyMap<String, List<String>>())
     private var approvalBusyKey by observable("")
     private var approvalError by observable("")
     private var approvalLoading by observable(true)
     private var approvalScrolled by observable(false)
+    private var approvalHostId = ""
 
     /** 任务列表滚出顶部后才亮起的 56 渐隐条 */
     private var listScrolled by observable(false)
+    /** 列表结构重建时保留当前偏移，避免本机移除把用户从列表中段弹回顶部 */
+    private var taskListScrollY = 0f
+    private var taskListRestoreOffset = 0f
 
     private val collapsedProjects = mutableSetOf<String>()
     private val themeOptions by observableList<DshSettingsChoice>()
@@ -161,9 +181,20 @@ internal class DshBusHomePage : BasePager() {
     private val taskRows by observableList<BusTaskAreaRow>()
     /** 展开/收起会改变行结构；Kuikly List 不跟随行集合重建，需要显式换一版。 */
     private var listRevision by observable(0)
+    /** 左滑只更新行内 transform；整页 vbind 不参与，避免拖动时丢滚动位置 */
+    private var taskSwipeRevision by observable(0)
+    private val taskSwipeState = BusTaskSwipeState { taskSwipeRevision++ }
 
     private var everLoaded by observable(false)
+    private var syncedThisConnection = false
     private var waitingTooLong by observable(false)
+    private var relayState by observable(DshRelayState())
+    private var connectionNoticeRevision by observable(0)
+    private var connectionToast by observable<BusConnectionNotice?>(null)
+    private var connectionToastDismissing by observable(false)
+    private var connectionToastKey = ""
+    private var connectionToastToken = 0L
+    private var removedHandledGeneration = -1L
     private var hasConnection = false
     private var connectionMode = ""
     private var databaseDir = ""
@@ -177,6 +208,9 @@ internal class DshBusHomePage : BasePager() {
     /** Bus 快照缓存：冷启动先读，收到网络快照后再覆盖。 */
     private var busCache: BusCache? = null
     private var localBusCache: DshLocalBusSnapshotCache? = null
+    private var localHidden: BusLocalHiddenTasks? = null
+    private var removeUndo by observable<BusChatRemoveUndoAction?>(null)
+    private var removeUndoToken = 0L
     private var hostId = ""
     private var lastCachedSnapshot = ""
     private var projectsInitialized = false
@@ -191,23 +225,46 @@ internal class DshBusHomePage : BasePager() {
             ),
         )
     }
-    private val retryCommands = mutableMapOf<String, BusCommand>()
+    private val retryCommands = mutableMapOf<String, BusRetryCommand>()
 
     // ---------- 派生数据 ----------
 
     /** 设计稿基线只有浅色；深色按面板配色桥接，保证不花掉 */
     private fun palette(): BusHomePalette = busSheetPalette(themeColors)
 
+    /** Relay 本机状态只认原生当前宿主，状态未就绪时禁止回退到最近配对档案 */
+    private fun hiddenHostId(): String {
+        val relayHostId = currentRelayHostId()
+        return busHomeHiddenHostId(
+            connectionMode = connectionMode,
+            activeRelayHostId = relayHostId,
+            cachedHostId = hostId,
+            knownHostId = knownHostId(relayHostId),
+            snapshotAgentId = homeView.device?.agentId.orEmpty(),
+        )
+    }
+
+    private fun locallyVisibleTasks(): List<BusHomeTask> {
+        val host = hiddenHostId()
+        if (host.isBlank()) return homeView.tasks
+        val baselines = runCatching { localHidden?.snapshot(host) }.getOrNull() ?: return homeView.tasks
+        return homeView.tasks.filterNot { task ->
+            localHidden?.isHidden(baselines, task.agentKey, task.id, task.updatedAt) == true
+        }
+    }
+
     private fun visibleTasks(): List<BusHomeTask> =
-        homeView.tasks.forAgents(selectedAgentKeys).filterNot { BusChatLocalHidden.isHidden(it.id) }
+        locallyVisibleTasks().forAgents(selectedAgentKeys)
 
     private fun visiblePendingCount(): Int = visibleTasks().count { it.pending }
 
     private fun visibleRunningCount(): Int = visibleTasks().count { it.status == "running" }
 
-    private fun approvalItemsNow(): List<BusApprovalItem> = homeView.approvalItems(selectedAgentKeys)
+    private fun approvalItemsNow(): List<BusApprovalItem> =
+        busApprovalOpenItems(homeView.approvalItems(selectedAgentKeys), approvalAnswered, approvalStates)
 
-    private fun openApprovalCount(): Int = busHomeOpenApprovalCount(approvalItemsNow(), approvalAnswered)
+    private fun openApprovalCount(): Int =
+        busHomeOpenApprovalCount(approvalItemsNow(), approvalAnswered, approvalStates)
 
     private fun devicePlatformAsset(): String = homeView.device?.platformAsset ?: "computer.svg"
 
@@ -246,7 +303,7 @@ internal class DshBusHomePage : BasePager() {
 
     /** 审批卡片的结构指纹：卡片序列 + 当前筛选段；answered / selection 等不进这里，否则每点一次整列重建 */
     private fun approvalBindKey(): String =
-        approvalItemsNow().joinToString("|") { it.key } + "#" + approvalFilter
+        approvalItemsNow().joinToString("|") { "${it.key}:${busApprovalContentKey(it)}" } + "#" + approvalFilter
 
     private fun agentAlertNow(): BusAgentAlert? {
         agentStatusRevision
@@ -300,6 +357,7 @@ internal class DshBusHomePage : BasePager() {
     private fun toggleAgentSelection(key: String) {
         // 至少保留一个可勾选的 Agent；取消最后一个时 busToggleAgentFilter 会原样返回
         selectedAgentKeys = busToggleAgentFilter(selectedAgentKeys, key, busAgentSelectableKeys(homeView.agents))
+        persistAgentFilter()
         // 勾选变了，可见任务与分组都得重算一遍
         syncTaskRows()
     }
@@ -308,7 +366,20 @@ internal class DshBusHomePage : BasePager() {
     private fun selectAllAgents() {
         if (selectedAgentKeys.isEmpty()) return
         selectedAgentKeys = emptySet()
+        persistAgentFilter()
         syncTaskRows()
+    }
+
+    private fun loadAgentFilter() {
+        val local = store ?: return
+        selectedAgentKeys = runCatching {
+            busLoadAgentFilter(hostId, local::loadSetting)
+        }.getOrDefault(emptySet())
+    }
+
+    private fun persistAgentFilter() {
+        val local = store ?: return
+        runCatching { busSaveAgentFilter(hostId, selectedAgentKeys, local::saveSetting) }
     }
 
     private fun toggleAgentExpanded(key: String) {
@@ -447,6 +518,9 @@ internal class DshBusHomePage : BasePager() {
     /** 切列表视图（最近 / 按项目）；同时记住它是「下一次点列表分段要回到的那个视图」 */
     private fun selectListViewMode(mode: String) {
         if (viewMode == mode && listViewMode == mode) return
+        taskSwipeState.closeAll()
+        taskListScrollY = 0f
+        taskListRestoreOffset = 0f
         // 先换数据、后换结构：
         // viewMode 在 vbind 绑定值里，赋值会同步重建列表子树；
         // 若等重建完再 diffUpdate，新的 List 会先按旧行渲染一帧（表现为慢一拍）
@@ -464,6 +538,7 @@ internal class DshBusHomePage : BasePager() {
     /** 底部胶囊的终端分段：切进审批视图，列表区换成 BusApprovalBoard */
     private fun selectApprovalView() {
         if (viewMode == BUS_VIEW_APPROVAL) return
+        taskSwipeState.closeAll()
         viewMode = BUS_VIEW_APPROVAL
         approvalScrolled = false
     }
@@ -476,7 +551,7 @@ internal class DshBusHomePage : BasePager() {
     /** 对齐原型：首次进入按项目时只展开第一组，其余折叠；用户手动操作后不再重置。 */
     private fun initProjectCollapseIfNeeded() {
         if (projectsInitialized || listViewMode != BUS_VIEW_PROJECTS) return
-        val groups = homeView.projectGroups(selectedAgentKeys)
+        val groups = homeView.copy(tasks = locallyVisibleTasks()).projectGroups(selectedAgentKeys)
         if (groups.isEmpty()) return
         groups.drop(1).forEach { group ->
             if (!collapsedProjects.contains(group.collapseKey())) collapsedProjects.add(group.collapseKey())
@@ -502,28 +577,38 @@ internal class DshBusHomePage : BasePager() {
      * 标题 / 时间 / 摘要变了的行才重建，滚动位置不动
      */
     private fun syncTaskRows(force: Boolean = false) {
+        val visible = visibleTasks()
         val nextRows = if (listViewMode == BUS_VIEW_PROJECTS) {
-            busTaskAreaProjectRows(homeView.projectGroups(selectedAgentKeys), collapsedProjects.toSet())
+            val visibleView = homeView.copy(tasks = visible)
+            busTaskAreaProjectRows(visibleView.projectGroups(selectedAgentKeys), collapsedProjects.toSet())
         } else {
-            busTaskAreaRecentRows(visibleTasks())
+            busTaskAreaRecentRows(visible)
         }
+        // 无变化轮询直接返回，不能把用户正在展开或拖动的操作区收掉
+        if (!force && taskRows == nextRows) {
+            applyBodyState(visible.size)
+            return
+        }
+        // diffUpdate 只重建内容变化的行；当前滑动行被替换时才结束未落定的拖动
+        taskSwipeState.prepareForRowRefresh(taskRows, nextRows, force)
         // 行身份只认任务 id / 分组 key：状态、时间、摘要变化留给 diffUpdate。
         // 新增、移除或排序变化必须重建列表，vforLazy 不会因为插入一行而刷新条数。
         val structural = force || !sameTaskAreaRowOrder(taskRows, nextRows)
         if (structural) {
+            taskListRestoreOffset = taskListScrollY
             taskRows.clear()
             taskRows.addAll(nextRows)
             listRevision++
         } else {
             taskRows.diffUpdate(nextRows)
         }
-        applyBodyState()
+        applyBodyState(visible.size)
     }
 
-    private fun applyBodyState() {
+    private fun applyBodyState(visibleTaskCount: Int) {
         val next = busHomeBodyState(
             hasDevice = homeView.device != null,
-            visibleTaskCount = visibleTasks().size,
+            visibleTaskCount = visibleTaskCount,
         )
         if (next != bodyState) bodyState = next
     }
@@ -567,10 +652,9 @@ internal class DshBusHomePage : BasePager() {
         }
     }
 
-    private fun switchComputer(hostId: String) {
-        val ok = runCatching {
-            acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME).switchToHost(hostId)
-        }.getOrDefault(false)
+    private fun switchComputer(targetHostId: String) {
+        val relay = acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME)
+        val ok = runCatching { relay.switchToHost(targetHostId) }.getOrDefault(false)
         if (!ok) {
             busBannerAgent = ""
             busBannerTitle = "切换电脑失败"
@@ -580,9 +664,12 @@ internal class DshBusHomePage : BasePager() {
             return
         }
         showSettings = false
-        localHostName = runCatching {
-            acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME).status().hostName
-        }.getOrDefault("")
+        val state = runCatching { relay.status() }.getOrNull()
+        localHostName = state?.hostName.orEmpty()
+        pendingOpenTaskId = ""
+        setActiveHost(state?.hostId.orEmpty().ifBlank { targetHostId })
+        restoreCachedHome()
+        refreshBusHome()
         setTimeout(pagerId, 800) { if (alive) refreshBusHome() }
         setTimeout(pagerId, 2_500) { if (alive) refreshBusHome() }
     }
@@ -676,6 +763,9 @@ internal class DshBusHomePage : BasePager() {
                 showAddComputer = false
                 showSettings = false
                 val module = acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME)
+                pendingOpenTaskId = ""
+                setActiveHost(runCatching { module.status().hostId }.getOrNull().orEmpty().ifBlank { result.hostId })
+                restoreCachedHome()
                 module.disconnect()
                 module.connect { refreshBusHome() }
                 setTimeout(pagerId, 1_200) { refreshBusHome() }
@@ -736,7 +826,7 @@ internal class DshBusHomePage : BasePager() {
         }
     }
 
-    private fun newTaskHasModels(): Boolean = newTaskModels().isNotEmpty()
+    private fun newTaskHasModels(): Boolean = busChatModelSelectionAvailable(newTaskModels())
 
     private fun toggleNewTaskModels() {
         if (!newTaskHasModels()) return
@@ -746,12 +836,7 @@ internal class DshBusHomePage : BasePager() {
     private fun selectNewTaskModel(modelId: String) {
         val model = newTaskModels().firstOrNull { it.id == modelId } ?: return
         newTaskModelId = model.id
-        newTaskEffort = when {
-            model.efforts.isEmpty() -> ""
-            model.efforts.any { it == newTaskEffort } -> newTaskEffort
-            model.defaultEffort.isNotBlank() -> model.defaultEffort
-            else -> model.efforts.first()
-        }
+        newTaskEffort = busChatModelEffortSelection(model, newTaskEffort)
         // 有强度可选时先让用户把强度定下来；没有就选完即收起
         showNewTaskModels = model.efforts.size > 1
     }
@@ -759,6 +844,74 @@ internal class DshBusHomePage : BasePager() {
     private fun selectNewTaskEffort(effort: String) {
         newTaskEffort = effort
         showNewTaskModels = false
+    }
+
+    /** FR-5.6：只写本机基线，不发送任何 Bus 命令 */
+    private fun removeTask(task: BusHomeTask) {
+        taskSwipeState.closeAll()
+        val host = hiddenHostId()
+        if (host.isBlank() || task.agentKey.isBlank() || task.id.isBlank() || task.updatedAt.isBlank()) {
+            showRemoveFailure("暂时无法移除", "任务版本信息暂不可用")
+            return
+        }
+        val hidden = runCatching {
+            localHidden?.hide(host, task.agentKey, task.id, task.updatedAt)
+        }.getOrNull()
+        if (hidden == null) {
+            showRemoveFailure("无法移除", "本机存储暂不可用")
+            return
+        }
+        syncTaskRows()
+        showRemoveUndo(
+            BusChatRemoveUndoAction(
+                hostId = host,
+                agentId = task.agentKey,
+                taskId = task.id,
+                updatedAt = task.updatedAt,
+            ),
+        )
+    }
+
+    private fun showRemoveFailure(title: String, body: String) {
+        busBannerAgent = ""
+        busBannerTitle = title
+        busBannerBody = body
+        busBannerVisible = true
+        setTimeout(pagerId, 3_000) { if (alive) busBannerVisible = false }
+    }
+
+    private fun showRemoveUndo(action: BusChatRemoveUndoAction) {
+        removeUndo = action
+        val token = ++removeUndoToken
+        setTimeout(pagerId, 3_000) {
+            if (alive && token == removeUndoToken) removeUndo = null
+        }
+    }
+
+    private fun clearRemoveUndo() {
+        removeUndoToken++
+        removeUndo = null
+    }
+
+    private fun undoRemove() {
+        val action = removeUndo ?: return
+        val restored = runCatching {
+            localHidden?.undo(action.hostId, action.agentId, action.taskId)
+        }.getOrNull()
+        if (restored == null) {
+            showRemoveFailure("撤销失败", "本机存储暂不可用")
+            return
+        }
+        clearRemoveUndo()
+        syncTaskRows()
+    }
+
+    private fun clearRemoveUndoIfRestored() {
+        val action = removeUndo ?: return
+        val stillHidden = runCatching {
+            localHidden?.isHidden(action.hostId, action.agentId, action.taskId, action.updatedAt)
+        }.getOrNull()
+        if (stillHidden == false) clearRemoveUndo()
     }
 
     /** 任务行 / 新任务共用的对话页；草稿态 taskId 为空。 */
@@ -772,9 +925,11 @@ internal class DshBusHomePage : BasePager() {
                 put("pageName", "bus_chat")
                 put("taskId", task.id)
                 put("agentId", device.agentId)
+                put("hostId", hiddenHostId())
                 put("hostName", device.name)
                 put("databaseDir", databaseDir)
                 put("source", task.source)
+                put("updatedAt", task.updatedAt)
                 put("connectorId", task.connectorId.orEmpty())
                 put("agentKey", task.agentKey)
                 put("agentName", task.agent)
@@ -823,7 +978,7 @@ internal class DshBusHomePage : BasePager() {
      * 每台电脑单独一份，切换电脑不会串。
      */
     private fun ensureUnreadBaseline(view: BusHomeView) {
-        val host = hostId.ifBlank { view.device?.agentId.orEmpty() }
+        val host = hiddenHostId()
         if (host.isBlank()) return
         var changed = false
         if (unreadHostId != host) {
@@ -846,7 +1001,7 @@ internal class DshBusHomePage : BasePager() {
     }
 
     private fun refreshUnreadMarkers() {
-        val host = hostId.ifBlank { unreadHostId }
+        val host = hiddenHostId()
         if (host.isBlank()) return
         unreadHostId = host
         unreadSeen.clear()
@@ -861,7 +1016,7 @@ internal class DshBusHomePage : BasePager() {
     }
 
     private fun markTaskRead(task: BusHomeTask) {
-        val host = hostId.ifBlank { unreadHostId }
+        val host = hiddenHostId()
         if (host.isBlank()) return
         if (unreadHostId != host) {
             unreadHostId = host
@@ -900,6 +1055,7 @@ internal class DshBusHomePage : BasePager() {
                 put("pageName", "bus_chat")
                 put("taskId", "")
                 put("agentId", device.agentId)
+                put("hostId", hiddenHostId())
                 put("hostName", device.name)
                 put("databaseDir", databaseDir)
                 put("source", agent.source)
@@ -1008,6 +1164,14 @@ internal class DshBusHomePage : BasePager() {
         approvalSelection = approvalSelection + (key to labels)
     }
 
+    private fun toggleApprovalDetail(key: String) {
+        approvalExpandedDetails = if (key in approvalExpandedDetails) {
+            approvalExpandedDetails - key
+        } else {
+            approvalExpandedDetails + key
+        }
+    }
+
     /**
      * 发送 approve
      *
@@ -1020,17 +1184,36 @@ internal class DshBusHomePage : BasePager() {
             return
         }
         if (approvalBusyKey.isNotEmpty()) return
+        val requestKey = busApprovalContentKey(item)
+        val current = approvalStates[item.key] ?: BusApprovalRequestState(requestKey, requestId = item.requestId)
+        if (current.key != requestKey || !busApprovalCanAnswer(current.phase)) return
+        val quickQuestion = item.questions.singleOrNull().takeIf { busApprovalQuickSend(item) }
+        val canSend = when {
+            !allow -> true
+            busApprovalRequiresDirectReply(item) -> false
+            quickQuestion != null -> {
+                val selected = answers[quickQuestion.id]?.singleOrNull()
+                selected != null && selected in quickQuestion.options.map { it.first }
+            }
+            item.questions.all { it.options.isEmpty() } -> true
+            else -> busApprovalHasSelection(item, approvalSelection)
+        }
+        if (!canSend) return
+        val submitting = busApprovalBeginAnswer(current)
+        if (submitting == current) return
+        approvalStates = approvalStates + (item.key to submitting)
         approvalBusyKey = item.key
         approvalError = ""
+        val attempt = submitting.attempt
+        val requestHost = device.agentId
+        val sentAnswers = when {
+            !allow -> emptyMap()
+            quickQuestion != null -> answers
+            else -> busApprovalAnswers(item, approvalSelection)
+        }
         sendCommand(
-            retryKey = listOf(
-                "approve",
-                device.agentId,
-                item.taskId,
-                item.requestId,
-                allow.toString(),
-                answers.entries.joinToString(";") { "${it.key}=${it.value.joinToString(",")}" },
-            ).joinToString("|"),
+            retryKey = busApprovalCommandRetryKey(requestHost, item.taskId, item.requestId),
+            requireSamePayload = true,
             build = { id, createdAt ->
                 BusCommands.approve(
                     commandId = id,
@@ -1039,48 +1222,140 @@ internal class DshBusHomePage : BasePager() {
                     taskId = item.taskId,
                     requestId = item.requestId,
                     allow = allow,
-                    answers = answers,
+                    answers = sentAnswers,
                 )
             },
         ) { result ->
             setTimeout(pagerId, 0) {
-                approvalBusyKey = ""
-                when (result) {
-                    is BusSendResult.Confirmed -> if (result.ok) {
-                        approvalAnswered = approvalAnswered + (item.key to allow)
-                        clearApprovalSelection(item.key)
-                        refreshBusHome()
-                        setTimeout(pagerId, 800) { refreshBusHome() }
+                if (!alive || approvalHostId != requestHost) return@setTimeout
+                val ok = result is BusSendResult.Confirmed && result.ok
+                // 发送器与首页读同一份原生快照；失败回执先对齐缺失事实，避免先闪错误再变失效
+                if (!ok) refreshBusHome()
+                val latest = approvalStates[item.key] ?: return@setTimeout
+                if (latest.key != requestKey || latest.attempt != attempt) return@setTimeout
+                if (approvalBusyKey == item.key) approvalBusyKey = ""
+                val finished = busApprovalWithTerminalTime(
+                    busApprovalFinishAnswer(latest, requestKey, attempt, ok),
+                    latest,
+                    currentTimeMillis(),
+                )
+                approvalStates = approvalStates + (item.key to finished)
+                busApprovalNotice(latest, finished)?.let(::showApprovalNotice)
+                if (ok) {
+                    approvalAnswered = approvalAnswered + (item.key to allow)
+                    clearApprovalSelection(item.key)
+                    refreshBusHome()
+                    setTimeout(pagerId, 800) { refreshBusHome() }
+                } else {
+                    approvalError = if (finished.phase == BusApprovalPhase.Invalid) {
+                        ""
                     } else {
-                        approvalError = result.error.ifBlank { "发送失败" }
+                        when (result) {
+                            is BusSendResult.Confirmed -> result.error.ifBlank { "发送失败" }
+                            is BusSendResult.Failed -> failedCommandMessage(result, "发送失败")
+                            else -> result.message
+                        }
                     }
-                    is BusSendResult.Failed -> approvalError = failedCommandMessage(result, "发送失败")
-                    else -> approvalError = result.message
                 }
             }
         }
     }
 
-    private fun clearApprovalSelection(itemKey: String) {
-        val prefix = busApprovalSelectionKey(itemKey, "")
-        val next = approvalSelection.filterKeys { !it.startsWith(prefix) }
-        if (next != approvalSelection) approvalSelection = next
+    /**
+     * 实时快照推进请求生命周期；缓存快照只还原内容，不能据缺失判定电脑先处理
+     *
+     * 同 requestId 的内容变化只重置可编辑状态；终态与在途回执不随内容复活
+     */
+    private fun reconcileApprovalState(next: BusHomeView, authoritative: Boolean) {
+        val host = hiddenHostId()
+        if (approvalHostId != host) {
+            approvalHostId = host
+            approvalAnswered = emptyMap()
+            approvalStates = emptyMap()
+            approvalCatalog = emptyMap()
+            approvalSelection = emptyMap()
+            approvalExpandedDetails = emptySet()
+            approvalBusyKey = ""
+            approvalError = ""
+        }
+        val live = next.approvalItems(emptySet()).associateBy { it.key }
+        val catalog = approvalCatalog + live
+        var states = approvalStates
+        var selection = approvalSelection
+        var answered = approvalAnswered
+        var expanded = approvalExpandedDetails
+
+        live.forEach { (key, item) ->
+            val contentKey = busApprovalContentKey(item)
+            val current = states[key]
+            val observed = if (current == null) {
+                BusApprovalRequestState(contentKey, attempt = 1, requestId = item.requestId)
+            } else {
+                busApprovalObserveContent(current, item.requestId, contentKey, authoritative)
+            }
+            val resetEditable = current == null ||
+                current.requestId != item.requestId ||
+                (current.key != contentKey && observed.phase == BusApprovalPhase.Pending)
+            if (resetEditable) {
+                selection = withoutApprovalSelection(item.key, selection)
+                answered = answered - key
+                expanded = expanded - key
+            }
+            states = states + (key to observed)
+            selection = busApprovalSeedSelection(item.key, item.questions, selection)
+        }
+
+        catalog.forEach { (key, item) ->
+            if (key in live) return@forEach
+            val current = states[key] ?: return@forEach
+            val observed = busApprovalWithTerminalTime(
+                busApprovalObserveRequest(current, null, authoritative),
+                current,
+                currentTimeMillis(),
+            )
+            states = states + (key to observed)
+            busApprovalNotice(current, observed)?.let(::showApprovalNotice)
+            if (observed.phase != BusApprovalPhase.Pending &&
+                observed.phase != BusApprovalPhase.Failed &&
+                observed.phase != BusApprovalPhase.Submitting
+            ) {
+                selection = withoutApprovalSelection(item.key, selection)
+                expanded = expanded - key
+            }
+        }
+
+        val kept = busApprovalRetainedKeys(live.keys, states)
+        val removed = (catalog.keys + states.keys).filter { it !in kept }
+        removed.forEach { key ->
+            answered = answered - key
+            selection = selection.filterKeys { !it.startsWith("$key|") }
+            expanded = expanded - key
+            if (approvalBusyKey == key) approvalBusyKey = ""
+        }
+        approvalCatalog = catalog.filterKeys { it in kept }
+        approvalStates = states.filterKeys { it in kept }
+        approvalSelection = selection
+        approvalAnswered = answered
+        approvalExpandedDetails = expanded
     }
 
-    /**
-     * 快照是全量替换，这里把已经不存在的卡片裁掉
-     *
-     * 不裁的话桌面端重复投递同一个 requestId 时，那张卡会一直灰着
-     */
-    private fun pruneApprovalState() {
-        // 按「不过滤」的口径裁，免得切 Agent 筛选把别的卡片处理记录也清了
-        val keys = homeView.approvalItems(emptySet()).map { it.key }.toSet()
-        if (approvalAnswered.keys.any { it !in keys }) {
-            approvalAnswered = approvalAnswered.filterKeys { it in keys }
-        }
-        val prefixes = keys.map { it + "|" }
-        val nextSelection = approvalSelection.filterKeys { key -> prefixes.any { key.startsWith(it) } }
-        if (nextSelection != approvalSelection) approvalSelection = nextSelection
+    private fun showApprovalNotice(message: String) {
+        busBannerTitle = "审批更新"
+        busBannerBody = message
+        busBannerVisible = true
+        setTimeout(pagerId, 2_500) { if (alive) busBannerVisible = false }
+    }
+
+    private fun clearApprovalSelection(itemKey: String) {
+        approvalSelection = withoutApprovalSelection(itemKey, approvalSelection)
+    }
+
+    private fun withoutApprovalSelection(
+        itemKey: String,
+        selection: Map<String, List<String>>,
+    ): Map<String, List<String>> {
+        val prefix = busApprovalSelectionKey(itemKey, "")
+        return selection.filterKeys { !it.startsWith(prefix) }
     }
 
     // ---------- Agent 重启（协议 3.9） ----------
@@ -1197,6 +1472,7 @@ internal class DshBusHomePage : BasePager() {
         val cleared = localBusCache?.let { runCatching { it.clearHost(hostId) }.isSuccess } == true
         if (!cleared) {
             runCatching { store?.clearBusCache(BusCacheScope.bus(hostId)) }
+            runCatching { store?.clearBusCache(BusCacheScope.hiddenTasks(hostId)) }
             runCatching { store?.clearScope(BusCacheScope.relay(hostId)) }
         }
         runCatching { prefs()?.setItem(unreadSeenKey(hostId), "") }
@@ -1278,11 +1554,32 @@ internal class DshBusHomePage : BasePager() {
     private fun sendCommand(
         retryKey: String,
         build: (id: String, createdAt: String) -> String,
+        requireSamePayload: Boolean = false,
         onDone: (BusSendResult) -> Unit,
     ) {
-        val command = retryCommands[retryKey] ?: commandSender.prepare(build)
+        val previous = retryCommands[retryKey]
+        val decision = busRetryCommandDecision(previous, requireSamePayload, build)
+        if (decision == BusRetryCommandDecision.Reject) {
+            onDone(
+                BusSendResult.Failed(
+                    status = 0,
+                    body = BUS_APPROVAL_PAYLOAD_CHANGED,
+                    message = BUS_APPROVAL_PAYLOAD_CHANGED,
+                ),
+            )
+            return
+        }
+        val command = if (decision == BusRetryCommandDecision.Reuse) {
+            requireNotNull(previous).command
+        } else {
+            commandSender.prepare(build)
+        }
         commandSender.send(command) { result ->
-            if (result.retryable) retryCommands[retryKey] = command else retryCommands.remove(retryKey)
+            if (result.retryable) {
+                retryCommands[retryKey] = BusRetryCommand(command, result)
+            } else {
+                retryCommands.remove(retryKey)
+            }
             onDone(result)
         }
     }
@@ -1297,6 +1594,8 @@ internal class DshBusHomePage : BasePager() {
         super.pageDidAppear()
         // 从会话页返回时重新读一次标记，保证行尾点和服务端最新的 updatedAt 对齐
         refreshUnreadMarkers()
+        syncTaskRows()
+        BusChatRemoveUndo.consume()?.let(::showRemoveUndo)
         if (showAgentSheet || showNewTaskSheet) probeAgents()
     }
 
@@ -1307,6 +1606,7 @@ internal class DshBusHomePage : BasePager() {
         getBackPressHandler().addCallback(object : BackPressCallback() {
             override fun handleOnBackPressed() {
                 when {
+                    taskSwipeState.hasOpenRow() -> taskSwipeState.closeAll()
                     showThemePicker -> showThemePicker = false
                     showRemoveProject -> showRemoveProject = false
                     projectMenuPath.isNotEmpty() -> closeProjectMenu()
@@ -1316,6 +1616,7 @@ internal class DshBusHomePage : BasePager() {
                     showNewTaskModels -> showNewTaskModels = false
                     showNewTaskSheet -> showNewTaskSheet = false
                     showAddComputer -> showAddComputer = false
+                    showLicenses -> showLicenses = false
                     showSettings -> showSettings = false
                     showDeviceSheet -> showDeviceSheet = false
                     showAgentSheet -> closeAgentSheet()
@@ -1332,6 +1633,7 @@ internal class DshBusHomePage : BasePager() {
             runCatching { createDshLocalStore("$databaseDir/dsh.db", null) }.getOrNull()
         }
         localBusCache = store?.let { runCatching { DshLocalBusSnapshotCache(it) }.getOrNull() }
+        localHidden = localBusCache?.let { BusLocalHiddenTasks(it) }
         busCache = localBusCache?.let {
             runCatching { BusCache(it, nowIso = { BusCommands.createdAt() }) }.getOrNull()
         }
@@ -1341,10 +1643,19 @@ internal class DshBusHomePage : BasePager() {
             val profile = runCatching { store?.loadRelayProfile() }.getOrNull()
             if (profile != null) connectionMode = "relay"
         }
-        hostId = knownHostId()
-        localHostName = runCatching { store?.loadRelayProfile()?.hostName }
-            .getOrNull()
-            .orEmpty()
+        val relayState = if (connectionMode == "relay") {
+            runCatching { acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME).status() }.getOrNull()
+        } else {
+            null
+        }
+        val initialHostId = if (connectionMode == "relay") relayState?.hostId.orEmpty() else knownHostId()
+        // 走统一入口，冷启动预置 hostId 时也会恢复该电脑已保存的 Agent 筛选
+        setActiveHost(initialHostId)
+        localHostName = if (connectionMode == "relay") {
+            relayState?.hostName.orEmpty()
+        } else {
+            runCatching { store?.loadRelayProfile()?.hostName }.getOrNull().orEmpty()
+        }
         hasConnection = connectionMode.isNotEmpty()
         val savedView = runCatching {
             acquireModule<SharedPreferencesModule>(SharedPreferencesModule.MODULE_NAME)
@@ -1362,14 +1673,14 @@ internal class DshBusHomePage : BasePager() {
             ),
         )
         setTimeout(pagerId, 50) { syncNavigationBarColor() }
-        applyBodyState()
+        applyBodyState(homeView.tasks.size)
         // 冷启动：先用本地缓存渲染，再等网络快照覆盖
         restoreCachedHome()
         refreshBusHome()
         pollBusHome()
         pollBusNotify()
         connectIfNeeded()
-        watchRelayRemoval()
+        watchRelayState()
         setTimeout(pagerId, 2_000) {
             if (alive && settingsPhones.isEmpty()) loadSettingsPhones()
         }
@@ -1397,31 +1708,41 @@ internal class DshBusHomePage : BasePager() {
         }
     }
 
-    /**
-     * 电脑端移除这台手机后，不留在旧快照上反复重连；清掉这台电脑的本机档案，
-     * 直接打开扫码入口（FR-3.6 验收）。
-     */
-    private fun watchRelayRemoval() {
+    /** FR-4.6：监听连接阶段；被移除时清旧快照，由内联状态栏提供重新扫码入口 */
+    private fun watchRelayState() {
         runCatching {
             acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME).subscribe { state ->
-                if (!alive || state.phase != DshRelayPhase.REMOVED) return@subscribe
+                if (!alive) return@subscribe
                 setTimeout(pagerId, 0) {
                     if (!alive) return@setTimeout
+                    relayState = state
+                    if (state.phase != DshRelayPhase.READY) syncedThisConnection = false
+                    connectionNoticeRevision++
+                    updateConnectionToast()
+                    if (state.phase != DshRelayPhase.REMOVED || state.generation == removedHandledGeneration) {
+                        return@setTimeout
+                    }
+                    removedHandledGeneration = state.generation
                     val removedHost = state.hostId
                     connectionMode = ""
                     hasConnection = false
                     homeView = BusHomeView(device = null, agents = emptyList(), tasks = emptyList())
+                    approvalAnswered = emptyMap()
+                    approvalStates = emptyMap()
+                    approvalCatalog = emptyMap()
+                    approvalSelection = emptyMap()
+                    approvalExpandedDetails = emptySet()
+                    approvalBusyKey = ""
+                    approvalError = ""
+                    approvalHostId = ""
                     syncTaskRows(force = true)
-                    applyBodyState()
                     everLoaded = false
                     waitingTooLong = false
                     approvalLoading = false
                     showSettings = false
                     showDeviceSheet = false
-                    showAddComputer = true
                     showRemovePhone = false
                     showRevokeGroup = false
-                    addComputerError = state.message.ifBlank { "这台电脑已移除本机，请重新扫码" }
                     localHostName = ""
                     if (removedHost.isNotBlank()) {
                         runCatching { store?.clearRelayProfile(removedHost) }
@@ -1431,14 +1752,66 @@ internal class DshBusHomePage : BasePager() {
         }
     }
 
+    private fun connectionNotice(): BusConnectionNotice? {
+        connectionNoticeRevision
+        return busConnectionNotice(relayState, currentTimeMillis(), hasSnapshot = syncedThisConnection)
+    }
+
+    private fun updateConnectionToast() {
+        val next = connectionNotice()
+        val key = busConnectionNoticeKey(next, relayState.phase)
+        if (key != connectionToastKey) {
+            connectionToastKey = key
+            connectionToastToken++
+            val token = connectionToastToken
+            connectionToast = next
+            connectionToastDismissing = false
+            if (next != null) {
+                setTimeout(pagerId, 4_000) {
+                    if (alive && token == connectionToastToken) connectionToastDismissing = true
+                }
+                setTimeout(pagerId, 4_250) {
+                    if (alive && token == connectionToastToken) connectionToast = null
+                }
+            }
+        } else if (next != null && !connectionToastDismissing) {
+            connectionToast = next
+        }
+    }
+
+    private fun retryConnectionNow() {
+        runCatching { acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME).retryNow() }
+    }
+
     private fun refreshBusHome() {
-        val json = runCatching {
-            acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME).busHomeJson()
-        }.getOrNull() ?: return
+        val relay = acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME)
+        val relayState = runCatching { relay.status() }.getOrNull()
+        if (relayState != null) {
+            this.relayState = relayState
+            connectionNoticeRevision++
+            updateConnectionToast()
+        }
+        val activeRelayHostId = relayState?.hostId.orEmpty()
+        if (connectionMode == "relay") {
+            if (activeRelayHostId.isBlank()) return
+            // 原生 attach 可能晚于首页 created；等当前宿主确认后再恢复对应缓存
+            if (hostId != activeRelayHostId) {
+                setActiveHost(activeRelayHostId)
+                restoreCachedHome()
+            }
+        }
+        val json = runCatching { relay.busHomeJson() }.getOrNull() ?: return
         val element = runCatching { busParse(json) }.getOrNull() ?: return
         val next = buildHomeView(element) ?: return
-        resolveHostId(next)
-        applyHomeView(next)
+        if (!busHomeSnapshotUsable(connectionMode, activeRelayHostId, next.device != null)) return
+        if (connectionMode == "relay") {
+            setActiveHost(activeRelayHostId)
+        } else {
+            resolveHostId(next)
+        }
+        val authoritative = connectionMode != "relay" || relayState?.phase == DshRelayPhase.READY
+        applyHomeView(next, authoritative)
+        updateConnectionToast()
         cacheSnapshot(json)
     }
 
@@ -1449,20 +1822,31 @@ internal class DshBusHomePage : BasePager() {
         busStore.toHomeView().takeIf { it.device != null }
     }.getOrNull()
 
-    private fun applyHomeView(next: BusHomeView) {
+    private fun applyHomeView(next: BusHomeView, authoritative: Boolean) {
+        syncedThisConnection = authoritative
         everLoaded = true
         waitingTooLong = false
         approvalLoading = false
         if (next != homeView) homeView = next
-        // 电脑上的 Agent 少掉了就把勾选项裁掉，免得筛选出一个空列表；
-        // 全部可勾选的 Agent 都在时归一成空集合（全选），与面板首次打开的语义一致
-        if (selectedAgentKeys.isNotEmpty()) {
-            val selectable = busAgentSelectableKeys(next.agents)
-            val kept = selectedAgentKeys.filterTo(mutableSetOf()) { it in selectable }
-            val normalized = if (kept.isEmpty() || kept.containsAll(selectable)) emptySet() else kept
-            if (normalized != selectedAgentKeys) selectedAgentKeys = normalized
+        runCatching {
+            localHidden?.reconcile(
+                hiddenHostId(),
+                next.tasks.map { BusLocalTaskVersion(it.agentKey, it.id, it.updatedAt) },
+            )
         }
-        pruneApprovalState()
+        clearRemoveUndoIfRestored()
+        // 已保存的 Agent 选择按电脑保留；Agent 暂时不可用时，下次可用仍恢复原选择
+        if (selectedAgentKeys.isNotEmpty()) {
+            val normalized = busReconcileSavedAgentFilter(
+                selectedAgentKeys,
+                busAgentSelectableKeys(next.agents),
+            )
+            if (normalized != selectedAgentKeys) {
+                selectedAgentKeys = normalized
+                persistAgentFilter()
+            }
+        }
+        reconcileApprovalState(next, authoritative)
         initProjectCollapseIfNeeded()
         ensureUnreadBaseline(next)
         syncAgentStatusRevision(next.agents)
@@ -1479,40 +1863,89 @@ internal class DshBusHomePage : BasePager() {
         openBusChat(task)
     }
 
-    /** 当前电脑的稳定 id：优先用配对档案，其次路由参数；都不行才退回快照 agentId。 */
-    private fun knownHostId(): String {
-        val fromProfile = runCatching { store?.loadRelayProfile()?.hostId }
+    /** 当前 Relay 宿主由原生活动连接决定，不能由最近配对时间推断 */
+    private fun currentRelayHostId(): String = runCatching {
+        acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME).status().hostId
+    }.getOrDefault("")
+
+    /** 当前电脑的稳定 id：Relay 当前连接优先，其次配对档案和路由参数 */
+    private fun knownHostId(relayHostId: String = currentRelayHostId()): String {
+        val profileHostId = runCatching { store?.loadRelayProfile()?.hostId }
             .getOrNull()
             .orEmpty()
-        if (fromProfile.isNotEmpty()) return fromProfile
-        val fromParams = pageData.params.optString("profileId")
-        return if (fromParams.isNotEmpty() && fromParams != DshSessionScope.DEFAULT_REMOTE_PROFILE_ID) {
-            fromParams
-        } else {
-            ""
-        }
+        return busHomeKnownHostId(
+            activeRelayHostId = relayHostId,
+            profileHostId = profileHostId,
+            routeHostId = pageData.params.optString("profileId"),
+            defaultRemoteProfileId = DshSessionScope.DEFAULT_REMOTE_PROFILE_ID,
+        )
     }
 
     private fun resolveHostId(view: BusHomeView) {
-        hostId = knownHostId().ifEmpty { view.device?.agentId.orEmpty() }
+        val next = if (connectionMode == "relay") {
+            currentRelayHostId()
+        } else {
+            knownHostId().ifEmpty { view.device?.agentId.orEmpty() }
+        }
+        if (next.isNotEmpty()) setActiveHost(next)
+    }
+
+    /** 切宿主时清掉旧电脑的页面上下文，撤销和滑动都不能跨电脑复用 */
+    private fun setActiveHost(nextHostId: String) {
+        if (nextHostId == hostId) return
+        hostId = nextHostId
+        lastCachedSnapshot = ""
+        clearRemoveUndo()
+        taskSwipeState.closeAll()
+        homeView = BusHomeView(device = null, agents = emptyList(), tasks = emptyList())
+        loadAgentFilter()
+        collapsedProjects.clear()
+        projectsInitialized = false
+        everLoaded = false
+        syncedThisConnection = false
+        waitingTooLong = false
+        taskListScrollY = 0f
+        taskListRestoreOffset = 0f
+        approvalLoading = true
+        approvalScrolled = false
+        approvalHostId = ""
+        approvalAnswered = emptyMap()
+        approvalStates = emptyMap()
+        approvalCatalog = emptyMap()
+        approvalSelection = emptyMap()
+        approvalExpandedDetails = emptySet()
+        approvalBusyKey = ""
+        approvalError = ""
+        retryCommands.clear()
+        unreadHostId = ""
+        unreadSeen.clear()
+        unreadRevision++
+        syncTaskRows(force = true)
     }
 
     private fun restoreCachedHome() {
         val cache = busCache ?: return
         val ids = linkedSetOf<String>()
-        knownHostId().takeIf { it.isNotEmpty() }?.let { ids += it }
-        hostId.takeIf { it.isNotEmpty() }?.let { ids += it }
+        if (connectionMode == "relay") {
+            // 原生当前宿主未知时不能拿“最近配对”的缓存冒充当前电脑
+            currentRelayHostId().takeIf { it.isNotEmpty() }?.let { ids += it }
+        } else {
+            knownHostId().takeIf { it.isNotEmpty() }?.let { ids += it }
+            hostId.takeIf { it.isNotEmpty() }?.let { ids += it }
+        }
         for (id in ids) {
+            setActiveHost(id)
             val entry = runCatching { cache.load(id) }.getOrNull() ?: continue
             val restored = buildHomeView(entry.snapshot) ?: continue
-            hostId = id
-            applyHomeView(restored)
+            if (!busHomeSnapshotUsable(connectionMode, id, restored.device != null)) continue
+            applyHomeView(restored, authoritative = false)
             return
         }
     }
 
     private fun cacheSnapshot(json: String) {
         val cache = busCache ?: return
+        if (connectionMode == "relay" && hostId != currentRelayHostId()) return
         val id = hostId
         if (id.isEmpty() || json == lastCachedSnapshot) return
         if (runCatching { cache.save(id, json) }.isSuccess) lastCachedSnapshot = json
@@ -1575,12 +2008,12 @@ internal class DshBusHomePage : BasePager() {
     override fun body(): ViewBuilder {
         return {
             // 绑定值必须是单个可比较对象：这里只放「会改变结构」的东西
-            // （视图模式、Agent 多选、配色、有没有电脑），
+            // （Agent 多选、配色、有没有电脑）。视图模式只换列表区和左侧分段，
+            // 放进 key 会把头像栈这类静态资源一起重建，切 tab 时会闪
             // 快照内容改的是 taskRows / 文案 lambda，不参与重建
             vbind({
                 BusHomeBindKey(
                     pageWidth = this@DshBusHomePage.pagerData.pageViewWidth,
-                    viewMode = this@DshBusHomePage.viewMode,
                     selectedAgentKeys = this@DshBusHomePage.selectedAgentKeys,
                     palette = this@DshBusHomePage.palette(),
                     hasDevice = this@DshBusHomePage.homeView.device != null,
@@ -1592,7 +2025,6 @@ internal class DshBusHomePage : BasePager() {
                 val p = this@DshBusHomePage.palette()
                 val pageWidth = this@DshBusHomePage.pagerData.pageViewWidth
                 val pageHeight = this@DshBusHomePage.pagerData.pageViewHeight
-                val viewMode = this@DshBusHomePage.viewMode
                 View {
                     attr {
                         flex(1f)
@@ -1645,7 +2077,7 @@ internal class DshBusHomePage : BasePager() {
                         }
                         BusHomeListControls(
                             controlsWidth = busHomeCardWidth(pageWidth),
-                            viewMode = viewMode,
+                            viewMode = { this@DshBusHomePage.viewMode },
                             palette = p,
                             agents = this@DshBusHomePage.homeView.agents,
                             selectedKeys = this@DshBusHomePage.selectedAgentKeys,
@@ -1672,10 +2104,15 @@ internal class DshBusHomePage : BasePager() {
                                 initialRenderRows = BUS_HOME_INITIAL_RENDER_ROWS,
                                 maxRenderedRows = BUS_HOME_MAX_RENDERED_ROWS,
                                 preloadHeight = pageHeight,
+                                initialContentOffset = this@DshBusHomePage.taskListRestoreOffset,
                                 onScrollY = {
+                                    this@DshBusHomePage.taskListScrollY = it
                                     this@DshBusHomePage.listScrolled = it > 1f
                                 },
+                                swipeState = this@DshBusHomePage.taskSwipeState,
+                                swipeRevision = { this@DshBusHomePage.taskSwipeRevision },
                                 onOpenTask = { this@DshBusHomePage.openBusChat(it) },
+                                onRemoveTask = { this@DshBusHomePage.removeTask(it) },
                                 unread = { this@DshBusHomePage.isTaskUnread(it) },
                                 agentError = { this@DshBusHomePage.taskAgentError(it) },
                                 onToggleGroup = { key, expanded ->
@@ -1711,6 +2148,8 @@ internal class DshBusHomePage : BasePager() {
                                 items = this@DshBusHomePage.approvalItemsNow(),
                                 filter = this@DshBusHomePage.approvalFilter,
                                 answered = { this@DshBusHomePage.approvalAnswered },
+                                phases = { this@DshBusHomePage.approvalStates },
+                                expandedDetails = { this@DshBusHomePage.approvalExpandedDetails },
                                 selection = { this@DshBusHomePage.approvalSelection },
                                 busyKey = { this@DshBusHomePage.approvalBusyKey },
                                 error = { this@DshBusHomePage.approvalError },
@@ -1727,6 +2166,7 @@ internal class DshBusHomePage : BasePager() {
                                     this@DshBusHomePage.answerApproval(item, allow, answers)
                                 },
                                 onOpenTask = { this@DshBusHomePage.openApprovalTask(it) },
+                                onToggleDetail = { this@DshBusHomePage.toggleApprovalDetail(it) },
                                 onScrollY = { this@DshBusHomePage.approvalScrolled = it > 1f },
                             )
                         }
@@ -1744,6 +2184,26 @@ internal class DshBusHomePage : BasePager() {
                         onSelectListView = { this@DshBusHomePage.selectListView() },
                         onSelectApprovalView = { this@DshBusHomePage.selectApprovalView() },
                         onNewTask = { this@DshBusHomePage.openDraftChat() },
+                    )
+                    BusHomeRemoveUndoBar(
+                        pageWidth = pageWidth,
+                        palette = p,
+                        visible = { this@DshBusHomePage.removeUndo != null },
+                        onUndo = { this@DshBusHomePage.undoRemove() },
+                    )
+                    BusHomeConnectionNotice(
+                        pageWidth = pageWidth,
+                        palette = p,
+                        notice = { this@DshBusHomePage.connectionToast },
+                        dismissing = { this@DshBusHomePage.connectionToastDismissing },
+                        undoVisible = { this@DshBusHomePage.removeUndo != null },
+                        onAction = {
+                            when (this@DshBusHomePage.connectionToast?.kind) {
+                                BusConnectionNoticeKind.Reconnecting -> this@DshBusHomePage.retryConnectionNow()
+                                BusConnectionNoticeKind.Removed -> this@DshBusHomePage.openAddComputer()
+                                else -> Unit
+                            }
+                        },
                     )
                 }
             }
@@ -1873,6 +2333,9 @@ internal class DshBusHomePage : BasePager() {
                     onRemovePhone = { this@DshBusHomePage.askRemovePhone(it) },
                     onRevokeGroup = { this@DshBusHomePage.askRevokeGroup() },
                     onPickTheme = { this@DshBusHomePage.showThemePicker = true },
+                    onOpenLicenses = { this@DshBusHomePage.showLicenses = true },
+                    showLicenses = { this@DshBusHomePage.showLicenses },
+                    onCloseLicenses = { this@DshBusHomePage.showLicenses = false },
                 )
                 }
             }
@@ -2056,7 +2519,6 @@ internal class DshBusHomePage : BasePager() {
 /** vbind 绑定值：只放会改变页面结构的字段，任一变化都会重建主页内容 */
 private data class BusHomeBindKey(
     val pageWidth: Float,
-    val viewMode: String,
     val selectedAgentKeys: Set<String>,
     val palette: BusHomePalette,
     val hasDevice: Boolean,

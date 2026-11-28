@@ -1,6 +1,7 @@
 package com.kuikagentbus.ui.home
 
 import com.kuikagentbus.protocol.BusStore
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -48,7 +49,7 @@ internal data class BusHomeProject(
     val pinned: Boolean,
 )
 
-/** 按项目视图里的一个分组；tasks 已按待处理/更新时间排好序。 */
+/** 按项目视图里的一个分组；组内按 updatedAt 降序。 */
 internal data class BusHomeProjectGroup(
     val key: String,
     val name: String,
@@ -179,6 +180,7 @@ internal data class BusApprovalQuestion(
     val question: String,
     val options: List<Pair<String, String>>,
     val multiSelect: Boolean,
+    val header: String = "",
 )
 
 internal fun BusStore.toHomeView(): BusHomeView {
@@ -284,10 +286,10 @@ internal fun BusStore.toHomeView(): BusHomeView {
             val projectPath = task.string("projectPath").orEmpty()
             val projectName = task.string("projectName").orEmpty()
             val outsideProject = task.string("outsideProject")?.toBooleanStrictOrNull() == true
-            val projectKey = projectPath.ifBlank {
-                projectName.ifBlank {
-                    if (outsideProject) OUTSIDE_PROJECT_KEY else UNKNOWN_PROJECT_KEY
-                }
+            val projectKey = if (outsideProject) {
+                OUTSIDE_PROJECT_KEY
+            } else {
+                projectPath.ifBlank { projectName.ifBlank { UNKNOWN_PROJECT_KEY } }
             }
             val request = busPendingRequest(task)
             BusHomeTask(
@@ -331,7 +333,7 @@ private fun busPendingRequest(task: JsonObject): JsonObject =
 
 /**
  * `pendingRequest.questions`。协议里单选会整个省略 `multiSelect`（线格式是字面量 true），
- * 这里统一收敛成布尔值；一个可选项都没有的提问在审批卡上没法点选，直接丢掉。
+ * 这里统一收敛成布尔值；没有选项的问题保留为空列表，由审批卡提示直接回复
  */
 private fun busPendingQuestions(request: JsonObject): List<BusApprovalQuestion> =
     request.objects("questions").mapNotNull { question ->
@@ -340,7 +342,7 @@ private fun busPendingQuestions(request: JsonObject): List<BusApprovalQuestion> 
             val label = option.string("label").orEmpty()
             if (label.isBlank()) null else label to option.string("description").orEmpty()
         }
-        if (id.isBlank() || options.isEmpty()) {
+        if (id.isBlank()) {
             null
         } else {
             BusApprovalQuestion(
@@ -348,6 +350,7 @@ private fun busPendingQuestions(request: JsonObject): List<BusApprovalQuestion> 
                 question = question.string("question").orEmpty(),
                 options = options,
                 multiSelect = question.string("multiSelect")?.toBooleanStrictOrNull() == true,
+                header = question.string("header").orEmpty(),
             )
         }
     }
@@ -363,6 +366,40 @@ internal fun List<BusHomeTask>.forAgents(agentKeys: Set<String>): List<BusHomeTa
 /** 单选 key 转多选集合：空串（全部）转成空集合。 */
 internal fun busAgentFilterSet(agentKey: String): Set<String> =
     if (agentKey.isEmpty()) emptySet() else setOf(agentKey)
+
+private const val BUS_AGENT_FILTER_SETTING_PREFIX = "bus.agentFilter."
+
+/** FR-5.3：Agent 勾选按电脑存成本机偏好，空集合仍表示全部。 */
+internal fun busLoadAgentFilter(
+    hostId: String,
+    load: (String) -> String?,
+): Set<String> {
+    if (hostId.isEmpty()) return emptySet()
+    val encoded = load("$BUS_AGENT_FILTER_SETTING_PREFIX$hostId") ?: return emptySet()
+    return runCatching {
+        val values = Json.parseToJsonElement(encoded) as? JsonArray
+            ?: return emptySet()
+        values.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            .filter { it.isNotBlank() }
+            .toSet()
+    }.getOrDefault(emptySet())
+}
+
+/** 已保存的 Agent 选择只做全选归一，不因 Agent 暂时不可用而丢失 */
+internal fun busReconcileSavedAgentFilter(
+    selected: Set<String>,
+    selectableKeys: Set<String>,
+): Set<String> = if (selected.isNotEmpty() && selected == selectableKeys) emptySet() else selected
+
+internal fun busSaveAgentFilter(
+    hostId: String,
+    selected: Set<String>,
+    save: (String, String) -> Unit,
+) {
+    if (hostId.isEmpty()) return
+    val encoded = JsonArray(selected.sorted().map(::JsonPrimitive)).toString()
+    save("$BUS_AGENT_FILTER_SETTING_PREFIX$hostId", encoded)
+}
 
 /**
  * 面板里的实际勾选集合：空集合表示「全选」，展开成全部可勾选的 Agent。
@@ -510,14 +547,22 @@ internal fun BusHomeView.projectGroups(agentKeys: Set<String>): List<BusHomeProj
             groups += BusHomeProjectGroup(
                 key = project.key,
                 name = project.name.ifBlank { project.path },
-                tasks = list,
+                tasks = list.sortedByDescending { it.updatedAt },
                 path = project.path,
             )
         }
     }
     grouped.filterKeys { it !in projectKeys }
         .toList()
-        .sortedByDescending { (_, list) -> list.firstOrNull()?.updatedAt.orEmpty() }
+        .sortedWith(
+            compareBy<Pair<String, List<BusHomeTask>>> { (key, _) ->
+                when (key) {
+                    OUTSIDE_PROJECT_KEY -> 2
+                    UNKNOWN_PROJECT_KEY -> 1
+                    else -> 0
+                }
+            }.thenByDescending { (_, list) -> list.firstOrNull()?.updatedAt.orEmpty() },
+        )
         .forEach { (key, list) ->
             val name = when (key) {
                 OUTSIDE_PROJECT_KEY -> "不在项目中"
@@ -529,7 +574,7 @@ internal fun BusHomeView.projectGroups(agentKeys: Set<String>): List<BusHomeProj
                 OUTSIDE_PROJECT_KEY, UNKNOWN_PROJECT_KEY -> ""
                 else -> list.firstOrNull()?.projectPath.orEmpty()
             }
-            groups += BusHomeProjectGroup(key, name, list, path)
+            groups += BusHomeProjectGroup(key, name, list.sortedByDescending { it.updatedAt }, path)
         }
     return groups
 }

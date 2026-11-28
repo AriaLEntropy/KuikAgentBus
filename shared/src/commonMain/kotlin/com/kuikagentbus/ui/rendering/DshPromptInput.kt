@@ -7,6 +7,7 @@ import com.tencent.kuikly.core.base.BorderStyle
 import com.tencent.kuikly.core.base.Color
 import com.tencent.kuikly.core.base.ViewContainer
 import com.tencent.kuikly.core.base.attr.ImageUri
+import com.tencent.kuikly.core.directives.vif
 import com.tencent.kuikly.core.views.Image
 import com.tencent.kuikly.core.views.Text
 import com.tencent.kuikly.core.views.TextArea
@@ -24,6 +25,7 @@ fun ViewContainer<*, *>.DshPromptInput(
     placeholder: String,
     modelLabel: () -> String,
     modelEnabled: () -> Boolean,
+    showModel: () -> Boolean = { true },
     onPromptChange: (String) -> Unit,
     onModelClick: () -> Unit,
     colors: () -> DshColorTokens = { DshDefaultTheme.light },
@@ -58,40 +60,42 @@ fun ViewContainer<*, *>.DshPromptInput(
                 inputBlur { onKeyboardHeightChange(0f) }
             }
         }
-        View {
-            attr {
-                height(30f)
-                flexDirectionRow()
-                alignItemsCenter()
-                marginTop(8f)
-            }
-            View { attr { flex(1f) } }
+        vif({ showModel() }) {
             View {
                 attr {
                     height(30f)
                     flexDirectionRow()
                     alignItemsCenter()
-                    paddingLeft(11f)
-                    paddingRight(8f)
-                    borderRadius(15f)
-                    backgroundColor(colors().specificSelector)
-                    opacity(if (modelEnabled()) 1f else 0.6f)
+                    marginTop(8f)
                 }
-                event { click { if (modelEnabled()) onModelClick() } }
-                Text {
+                View { attr { flex(1f) } }
+                View {
                     attr {
-                        text(modelLabel())
-                        fontSize(11f)
-                        fontWeightMedium()
-                        color(colors().labelSecondary)
+                        height(30f)
+                        flexDirectionRow()
+                        alignItemsCenter()
+                        paddingLeft(11f)
+                        paddingRight(8f)
+                        borderRadius(15f)
+                        backgroundColor(colors().specificSelector)
+                        opacity(if (modelEnabled()) 1f else 0.6f)
                     }
-                }
-                Image {
-                    attr {
-                        src(ImageUri.commonAssets("chevron-down.svg"))
-                        size(10f, 10f)
-                        tintColor(colors().labelTertiary)
-                        marginLeft(4f)
+                    event { click { if (modelEnabled()) onModelClick() } }
+                    Text {
+                        attr {
+                            text(modelLabel())
+                            fontSize(11f)
+                            fontWeightMedium()
+                            color(colors().labelSecondary)
+                        }
+                    }
+                    Image {
+                        attr {
+                            src(ImageUri.commonAssets("chevron-down.svg"))
+                            size(10f, 10f)
+                            tintColor(colors().labelTertiary)
+                            marginLeft(4f)
+                        }
                     }
                 }
             }

@@ -50,6 +50,10 @@
     [[DshRelayRuntime shared] disconnect];
 }
 
+- (void)retryNow:(NSDictionary *)args {
+    [[DshRelayRuntime shared] retryNow];
+}
+
 - (void)forget:(NSDictionary *)args {
     KuiklyRenderCallback callback = args[KR_CALLBACK_KEY];
     [[DshRelayRuntime shared] forgetPairing];

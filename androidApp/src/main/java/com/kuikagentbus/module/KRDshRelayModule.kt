@@ -22,7 +22,8 @@ import java.security.SecureRandom
 import kotlin.concurrent.thread
 
 internal class KRDshRelayModule : KuiklyRenderBaseModule() {
-    private var stateListener: ((DshRelayNativeState) -> Unit)? = null
+    private var connectStateListener: ((DshRelayNativeState) -> Unit)? = null
+    private var subscribeStateListener: ((DshRelayNativeState) -> Unit)? = null
     private var pairCallback: KuiklyRenderCallback? = null
 
     override fun call(method: String, params: String?, callback: KuiklyRenderCallback?): Any? = when (method) {
@@ -35,7 +36,11 @@ internal class KRDshRelayModule : KuiklyRenderBaseModule() {
         "connect" -> {
             requestNotificationPermission()
             DshRelayManager.connect(requireNotNull(context))
-            listen(callback)
+            listen(callback, connection = true)
+            null
+        }
+        "retryNow" -> {
+            DshRelayManager.retryNow()
             null
         }
         "disconnect" -> {
@@ -114,8 +119,10 @@ internal class KRDshRelayModule : KuiklyRenderBaseModule() {
             null
         }
         "busTaskMessages" -> {
-            val taskId = runCatching { JSONObject(params ?: "{}").optString("taskId") }.getOrDefault("")
-            mapOf("json" to (AgentHostBus.taskMessagesJson(taskId) ?: ""))
+            val paramsJson = runCatching { JSONObject(params ?: "{}") }.getOrDefault(JSONObject())
+            val taskId = paramsJson.optString("taskId")
+            val agentId = paramsJson.optString("agentId")
+            mapOf("json" to (AgentHostBus.taskMessagesJson(taskId, agentId) ?: ""))
         }
         "busSkillList" -> {
             val key = runCatching { JSONObject(params ?: "{}").optString("key") }.getOrDefault("")
@@ -208,19 +215,28 @@ internal class KRDshRelayModule : KuiklyRenderBaseModule() {
             null
         }
         "subscribe" -> {
-            listen(callback)
+            listen(callback, connection = false)
             null
         }
         else -> null
     }
 
-    private fun listen(callback: KuiklyRenderCallback?) {
-        stateListener?.let(DshRelayManager::removeListener)
+    private fun listen(callback: KuiklyRenderCallback?, connection: Boolean) {
+        val previous = if (connection) connectStateListener else subscribeStateListener
+        previous?.let(DshRelayManager::removeListener)
         val listener: (DshRelayNativeState) -> Unit = { state ->
             activity?.runOnUiThread { callback?.invoke(state.toMap()) }
         }
-        stateListener = listener
+        if (connection) connectStateListener = listener else subscribeStateListener = listener
         DshRelayManager.addListener(listener)
+    }
+
+    override fun onDestroy() {
+        connectStateListener?.let(DshRelayManager::removeListener)
+        subscribeStateListener?.let(DshRelayManager::removeListener)
+        connectStateListener = null
+        subscribeStateListener = null
+        super.onDestroy()
     }
 
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -252,6 +268,8 @@ internal class KRDshRelayModule : KuiklyRenderBaseModule() {
         "clientId" to clientId,
         "paired" to paired,
         "generation" to generation,
+        "retryAt" to retryAt,
+        "upgrade" to upgrade,
     )
 
     private fun requestNotificationPermission() {

@@ -7,6 +7,7 @@ import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import com.kuikagentbus.data.connection.DshRelayPhase
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -33,6 +34,8 @@ internal data class DshRelayNativeState(
     val clientId: String = "",
     val paired: Boolean = false,
     val generation: Long = 0,
+    val retryAt: Long = 0L,
+    val upgrade: String = "",
 )
 
 internal object DshRelayManager {
@@ -42,6 +45,7 @@ internal object DshRelayManager {
     private val generation = AtomicLong(0)
     private val connecting = AtomicBoolean(false)
     private val reconnectScheduled = AtomicBoolean(false)
+    private val retryTicket = AtomicLong(0L)
     private val outbound = Any()
     private val http = OkHttpClient.Builder()
         .callTimeout(20, TimeUnit.SECONDS)
@@ -89,6 +93,7 @@ internal object DshRelayManager {
         appContext = context.applicationContext
         if (secrets == null) secrets = DshRelaySecrets(context.applicationContext)
         val stored = secrets ?: return
+        AgentHostBus.attachTaskMessageCache(context.applicationContext, stored.hostId().orEmpty())
         if (stored.hasPairing()) {
             hostId = stored.hostId().orEmpty()
             hostName = stored.hostName().orEmpty()
@@ -158,6 +163,7 @@ internal object DshRelayManager {
         }
     }
 
+    @Synchronized
     fun connect(context: Context) {
         attach(context)
         if (removed) {
@@ -172,6 +178,9 @@ internal object DshRelayManager {
             return
         }
         if (connecting.getAndSet(true)) return
+        // 新建连接作废旧退避线程，避免它拆掉刚建立的 READY 隧道
+        retryTicket.incrementAndGet()
+        reconnectScheduled.set(false)
         stopped = false
         startForeground(context)
         registerNetwork()
@@ -185,15 +194,41 @@ internal object DshRelayManager {
                 relayOrigin = relayOrigin,
                 paired = secrets?.hasPairing() == true,
                 generation = generation.get(),
+                upgrade = "",
             ),
         )
         thread(name = "dsh-relay-connect") { connectInternal() }
     }
 
+    /** FR-4.6：立即结束退避等待；旧定时线程凭 ticket 失效，不会重复连接 */
+    @Synchronized
+    fun retryNow() {
+        if (stopped || removed || state.phase != DshRelayPhase.RECONNECTING.name) return
+        retryTicket.incrementAndGet()
+        reconnectScheduled.set(false)
+        publish(state.copy(phase = "CONNECTING", message = "正在重新连接", retryAt = 0L))
+        thread(name = "dsh-relay-retry-now") {
+            if (!stopped && !removed && connecting.compareAndSet(false, true)) connectInternal()
+        }
+    }
+
+    @Synchronized
+    fun setHostUpgrade(message: String) {
+        if (stopped || removed || state.phase == DshRelayPhase.STOPPED.name) return
+        publish(state.copy(upgrade = message))
+    }
+
+    @Synchronized
+    fun clearHostUpgrade() {
+        if (!stopped && !removed && state.upgrade.isNotEmpty()) publish(state.copy(upgrade = ""))
+    }
+
+    @Synchronized
     fun disconnect() {
         stopped = true
         generation.incrementAndGet()
         connecting.set(false)
+        retryTicket.incrementAndGet()
         reconnectScheduled.set(false)
         unregisterNetwork()
         dropSocket()
@@ -207,6 +242,7 @@ internal object DshRelayManager {
     fun forget() {
         val current = hostId
         removed = false
+        AgentHostBus.forgetTaskMessages(current)
         disconnect()
         // FR-9.2 验收：解除配对时清掉这台电脑的产物缓存
         appContext?.cacheDir?.let { AgentHostBus.clearArtifactCache(it) }
@@ -245,7 +281,10 @@ internal object DshRelayManager {
 
     /** 移除一台非当前电脑的配对；当前电脑仍走 forget()。 */
     fun forgetHost(targetHostId: String) {
-        if (targetHostId == hostId) forget() else secrets?.clear(targetHostId)
+        if (targetHostId == hostId) forget() else {
+            AgentHostBus.forgetTaskMessages(targetHostId)
+            secrets?.clear(targetHostId)
+        }
     }
 
     /** FR-3.6：本组手机列表；sealedName 在这里解开成 name */
@@ -313,6 +352,10 @@ internal object DshRelayManager {
 
     private fun connectInternal() {
         val myGeneration = generation.incrementAndGet()
+        if (stopped || removed) {
+            connecting.set(false)
+            return
+        }
         dropSocket()
         try {
             val stored = secrets ?: throw IllegalStateException("missing secrets")
@@ -333,7 +376,9 @@ internal object DshRelayManager {
                     .build(),
             ).execute()
             val ticketJson = JSONObject(ticketResponse.body?.string().orEmpty().ifBlank { "{}" })
+            if (stopped || removed || myGeneration != generation.get()) return
             if (!ticketResponse.isSuccessful) {
+                if (ticketResponse.code == 412) setHostUpgrade("请升级 App")
                 if (
                     ticketResponse.code == 401 &&
                     ticketJson.optString("error") == "invalid_client_token"
@@ -420,7 +465,7 @@ internal object DshRelayManager {
             Log.e(TAG, "connect failed", error)
             connecting.set(false)
             if (!stopped && myGeneration == generation.get()) {
-                publish(DshRelayNativeState("ERROR", error.message ?: "连接失败", hostId = hostId, hostName = hostName, relayOrigin = relayOrigin, paired = true, generation = myGeneration))
+                publish(DshRelayNativeState("ERROR", error.message ?: "连接失败", hostId = hostId, hostName = hostName, relayOrigin = relayOrigin, paired = true, generation = myGeneration, upgrade = state.upgrade))
                 scheduleReconnect()
             }
         }
@@ -434,6 +479,7 @@ internal object DshRelayManager {
         myGeneration: Long,
         origin: String,
     ) {
+        if (stopped || myGeneration != generation.get()) return
         try {
             val msg = JSONObject(text)
             when (msg.optString("type")) {
@@ -478,6 +524,7 @@ internal object DshRelayManager {
     }
 
     private fun startLoopback(myGeneration: Long, origin: String, sessionId: String) {
+        if (stopped || myGeneration != generation.get()) return
         dropLoopback("replace")
         localToken = SealedTunnelCrypto.encodeBase64Url(SealedTunnelCrypto.randomBytes(24))
         val server = DshRelayLoopbackServer(localToken) { type, payload, channel -> sendInner(type, payload, channel, sessionId) }
@@ -494,7 +541,7 @@ internal object DshRelayManager {
         thread(name = "agent-host-bus", isDaemon = true) {
             val stored = secrets ?: return@thread
             runCatching {
-                AgentHostBus.start(port, token, stored, appContext) {
+                AgentHostBus.start(port, token, hostId, stored, appContext) {
                     !stopped && generation.get() == myGeneration
                 }
             }.onFailure { error -> Log.w(TAG, "agent-host bus stopped", error) }
@@ -576,6 +623,7 @@ internal object DshRelayManager {
         stopped = true
         generation.incrementAndGet()
         connecting.set(false)
+        retryTicket.incrementAndGet()
         reconnectScheduled.set(false)
         unregisterNetwork()
         dropSocket()
@@ -583,9 +631,10 @@ internal object DshRelayManager {
         accessSessionId = ""
         localToken = ""
         dropLoopback("removed")
+        val current = hostId
+        AgentHostBus.forgetTaskMessages(current)
         AgentHostBus.clear()
         stopForeground()
-        val current = hostId
         Log.w(TAG, "device removed by host: $reason hostId=$current")
         if (current.isNotBlank()) secrets?.clear(current)
         hostId = ""
@@ -597,6 +646,7 @@ internal object DshRelayManager {
                 "这台电脑已移除本机，请重新扫码",
                 hostId = current,
                 paired = false,
+                generation = generation.get(),
             ),
         )
     }
@@ -606,30 +656,33 @@ internal object DshRelayManager {
         if (!reconnectScheduled.compareAndSet(false, true)) return
         dropSocket()
         dropLoopback("reconnect")
+        val retryAt = System.currentTimeMillis() + 2_000L
+        val ticket = retryTicket.incrementAndGet()
         publish(
             state.copy(
                 phase = "RECONNECTING",
                 message = "扫码连接重试中",
                 localPort = 0,
                 localToken = "",
+                retryAt = retryAt,
             ),
         )
         thread(name = "dsh-relay-retry") {
             try {
                 Thread.sleep(2_000)
-                if (stopped) {
-                    reconnectScheduled.set(false)
-                    return@thread
-                }
+                if (stopped || ticket != retryTicket.get()) return@thread
                 // 先放开标志再尝试连接：这次尝试如果失败，会自己再 schedule 下一拍；
                 // 否则内层 scheduleReconnect 会被这里仍为 true 的标志吞掉，永久停住。
-                reconnectScheduled.set(false)
-                if (connecting.compareAndSet(false, true)) connectInternal()
+                if (reconnectScheduled.compareAndSet(true, false) &&
+                    connecting.compareAndSet(false, true)
+                ) {
+                    connectInternal()
+                }
             } catch (error: InterruptedException) {
-                reconnectScheduled.set(false)
+                if (ticket == retryTicket.get()) reconnectScheduled.set(false)
                 Thread.currentThread().interrupt()
             } catch (error: Exception) {
-                reconnectScheduled.set(false)
+                if (ticket == retryTicket.get()) reconnectScheduled.set(false)
                 Log.e(TAG, "relay retry failed", error)
                 scheduleReconnect()
             }
@@ -681,6 +734,11 @@ internal object DshRelayManager {
             override fun onAvailable(network: Network) {
                 if (!stopped && state.phase != "READY" && state.phase != "CONNECTING" && state.phase != "HANDSHAKING") {
                     thread(name = "dsh-relay-net") {
+                        synchronized(this@DshRelayManager) {
+                            if (stopped || state.phase == "READY") return@thread
+                            retryTicket.incrementAndGet()
+                            reconnectScheduled.set(false)
+                        }
                         if (connecting.compareAndSet(false, true)) connectInternal()
                     }
                 }

@@ -25,6 +25,9 @@ export class KRDshRelayModule extends KuiklyRenderBaseModule {
       case 'disconnect':
         DshRelayRuntime.shared.disconnect();
         return null;
+      case 'retryNow':
+        DshRelayRuntime.shared.retryNow();
+        return null;
       case 'forget':
         this.forget(callback);
         return null;

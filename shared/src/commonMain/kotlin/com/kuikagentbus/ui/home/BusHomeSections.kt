@@ -10,14 +10,22 @@ import com.tencent.kuikly.core.base.Color
 import com.tencent.kuikly.core.base.ColorStop
 import com.tencent.kuikly.core.base.Direction
 import com.tencent.kuikly.core.base.Rotate
+import com.tencent.kuikly.core.base.Translate
 import com.tencent.kuikly.core.base.ViewContainer
+import com.tencent.kuikly.core.base.ViewRef
 import com.tencent.kuikly.core.base.attr.ImageUri
+import com.tencent.kuikly.core.base.event.ClickParams
+import com.tencent.kuikly.core.base.event.PanGestureParams
+import com.tencent.kuikly.core.base.event.didAppear
+import com.tencent.kuikly.core.directives.vbind
 import com.tencent.kuikly.core.directives.vforLazy
 import com.tencent.kuikly.core.directives.vif
 import com.tencent.kuikly.core.layout.FlexPositionType
 import com.tencent.kuikly.core.reactive.collection.ObservableList
+import com.tencent.kuikly.core.timer.setTimeout
 import com.tencent.kuikly.core.views.Image
 import com.tencent.kuikly.core.views.List
+import com.tencent.kuikly.core.views.ListView
 import com.tencent.kuikly.core.views.Text
 import com.tencent.kuikly.core.views.View
 
@@ -138,6 +146,12 @@ internal object BusHomeSectionTokens {
     /** 任务行上下 padding：待处理 9、其余 8 */
     val rowPaddingVertical: Float get() = busHomePx(9f)
     val rowPaddingVerticalDense: Float get() = busHomePx(8f)
+
+    /** 左滑操作区 80、方向阈值 8；撤销条高 48，贴在底部悬浮栏上方 */
+    val swipeActionWidth: Float get() = busHomePx(80f)
+    val swipeTouchSlop: Float get() = busHomePx(8f)
+    val removeUndoHeight: Float get() = busHomePx(48f)
+    val removeUndoGap: Float get() = busHomePx(10f)
 
     /** 行内第二行（状态 + 摘要）的上间距：最近 4、按项目 2 */
     val metaRowTop: Float get() = busHomePx(4f)
@@ -438,8 +452,11 @@ internal fun busHomeAvatarSlots(agents: List<BusHomeAgent>, selectedKeys: Set<St
 }
 
 /** 审批队列里还没处理的条数：胶囊角标、「待处理 · N」与「全部 N」同一口径 */
-internal fun busHomeOpenApprovalCount(items: List<BusApprovalItem>, answered: BusApprovalAnswered): Int =
-    items.count { it.key !in answered }
+internal fun busHomeOpenApprovalCount(
+    items: List<BusApprovalItem>,
+    answered: BusApprovalAnswered,
+    phases: Map<String, BusApprovalRequestState> = emptyMap(),
+): Int = items.count { busApprovalIsOpen(it, answered, phases) }
 
 /** 胶囊角标文案：超过 99 收敛成 99+，免得撑破 16 高的圆角条 */
 internal fun busHomeBadgeLabel(count: Int): String = if (count > 99) "99+" else count.toString()
@@ -451,6 +468,100 @@ internal fun busHomeCardWidth(pageWidth: Float): Float =
 /** 卡内行宽 = 卡宽 - 卡内左右 padding（335 - 32 = 303） */
 internal fun busHomeRowWidth(pageWidth: Float): Float =
     (busHomeCardWidth(pageWidth) - BusHomeSectionTokens.cardPaddingHorizontal * 2f).coerceAtLeast(0f)
+
+// ---------- 任务行左滑 ----------
+
+internal const val BUS_TASK_SWIPE_AXIS_NONE = 0
+internal const val BUS_TASK_SWIPE_AXIS_HORIZONTAL = 1
+internal const val BUS_TASK_SWIPE_AXIS_VERTICAL = 2
+
+/** 超过触摸阈值后才认方向；斜向接近 45° 时继续观望，避免列表滚动和左滑互相抢 */
+internal fun busTaskSwipeAxis(dx: Float, dy: Float, touchSlop: Float): Int = when {
+    maxOf(kotlin.math.abs(dx), kotlin.math.abs(dy)) < touchSlop -> BUS_TASK_SWIPE_AXIS_NONE
+    kotlin.math.abs(dx) > kotlin.math.abs(dy) -> BUS_TASK_SWIPE_AXIS_HORIZONTAL
+    kotlin.math.abs(dy) > kotlin.math.abs(dx) -> BUS_TASK_SWIPE_AXIS_VERTICAL
+    else -> BUS_TASK_SWIPE_AXIS_NONE
+}
+
+/** 只允许向左露出操作区，右滑始终收回；位移不改变行高和后续行的位置 */
+internal fun busTaskSwipeOffset(startOffset: Float, dx: Float, actionWidth: Float): Float =
+    if (actionWidth <= 0f) 0f else (startOffset + dx).coerceIn(-actionWidth, 0f)
+
+/** 松手吸附：超过操作区约三分之一展开，否则关闭 */
+internal fun busTaskSwipeTarget(offset: Float, actionWidth: Float): Float =
+    if (actionWidth > 0f && offset <= -actionWidth * 0.36f) -actionWidth else 0f
+
+/** 已展开时，前景原始命中框仍覆盖操作区；按点击坐标补判，避免文字区域误开任务 */
+internal fun busTaskSwipeTapIsRemove(
+    pageX: Float,
+    cardLeft: Float,
+    cardWidth: Float,
+    actionWidth: Float,
+): Boolean = actionWidth > 0f && pageX >= cardLeft + cardWidth - actionWidth
+
+/** 首页统一持有滑移状态；行节点只读自己的 offset，不因拖动重建整个列表 */
+internal class BusTaskSwipeState(private val onChange: () -> Unit = {}) {
+    private val offsets = mutableMapOf<String, Float>()
+    private var draggingKey = ""
+
+    fun offset(key: String): Float = offsets[key] ?: 0f
+
+    fun isDragging(key: String): Boolean = draggingKey == key
+
+    fun hasOpenRow(): Boolean = offsets.isNotEmpty() || draggingKey.isNotEmpty()
+
+    /** 只有当前滑动行会被重建时才收尾；无变化轮询不打断展开和拖动 */
+    fun prepareForRowRefresh(
+        current: List<BusTaskAreaRow>,
+        next: List<BusTaskAreaRow>,
+        force: Boolean,
+    ) {
+        val key = offsets.keys.firstOrNull() ?: draggingKey
+        if (key.isEmpty()) return
+        val structural = force || !sameTaskAreaRowOrder(current, next)
+        if (!structural) {
+            val index = current.indexOfFirst { row ->
+                row is BusTaskAreaRow.Task && busTaskSwipeKey(row.task) == key
+            }
+            if (index >= 0 && current[index] == next[index]) return
+        }
+        closeAll()
+    }
+
+    fun begin(key: String, startOffset: Float) {
+        offsets.keys.filter { it != key }.forEach(offsets::remove)
+        offsets[key] = startOffset.coerceAtMost(0f)
+        draggingKey = key
+        touch()
+    }
+
+    fun move(key: String, offset: Float) {
+        if (draggingKey != key) return
+        offsets[key] = offset
+        touch()
+    }
+
+    fun snap(key: String, target: Float) {
+        if (draggingKey != key) return
+        if (target == 0f) offsets.remove(key) else offsets[key] = target
+        draggingKey = ""
+        touch()
+    }
+
+    fun closeAll() {
+        if (offsets.isEmpty() && draggingKey.isEmpty()) return
+        offsets.clear()
+        draggingKey = ""
+        touch()
+    }
+
+    private fun touch() {
+        onChange()
+    }
+}
+
+/** 状态和摘要会变，连接器 + 任务 id 才是滑移状态的稳定身份 */
+internal fun busTaskSwipeKey(task: BusHomeTask): String = "${task.agentKey}|${task.id}"
 
 // ---------- 顶部区 ----------
 
@@ -477,6 +588,83 @@ internal fun ViewContainer<*, *>.BusHomeHeaderGlow(pageWidth: Float, isDark: Boo
                 ColorStop(BusHomeTokens.headerLavenderClear, BusHomeSectionTokens.headerGlowEnd),
                 ColorStop(BusHomeTokens.headerLavenderClear, 1f),
             )
+        }
+    }
+}
+
+/** FR-4.6：连接变化只在底部短暂提醒，4 秒后淡出，不长期占据顶部 */
+internal fun ViewContainer<*, *>.BusHomeConnectionNotice(
+    pageWidth: Float,
+    palette: BusHomePalette,
+    notice: () -> BusConnectionNotice?,
+    dismissing: () -> Boolean,
+    undoVisible: () -> Boolean,
+    onAction: () -> Unit,
+) {
+    vif({ notice() != null }) {
+        View {
+            attr {
+                positionType(FlexPositionType.ABSOLUTE)
+                left(BusHomeTokens.spacePage)
+                right(BusHomeTokens.spacePage)
+                bottom(
+                    maxOf(BusHomeTokens.capsuleBottomInset, pagerData.safeAreaInsets.bottom) +
+                        maxOf(BusHomeTokens.capsuleHeight, BusHomeTokens.fabSize) +
+                        BusHomeSectionTokens.removeUndoGap +
+                        if (undoVisible()) BusHomeSectionTokens.removeUndoHeight + BusHomeSectionTokens.removeUndoGap else 0f,
+                )
+                width(pageWidth - BusHomeTokens.spacePage * 2f)
+                paddingLeft(busHomePx(14f))
+                paddingRight(busHomePx(14f))
+                paddingTop(busHomePx(11f))
+                paddingBottom(busHomePx(11f))
+                borderRadius(busHomePx(14f))
+                backgroundColor(if (palette.isDark) palette.sheet else Color(0xFFFFFFFF))
+                boxShadow(
+                    BoxShadow(
+                        0f,
+                        BusHomeSectionTokens.fabShadowY,
+                        BusHomeSectionTokens.fabShadowBlur,
+                        BusHomeTokens.fabShadow,
+                        fill = false,
+                    ),
+                )
+                flexDirectionRow()
+                alignItemsCenter()
+                opacity(if (dismissing()) 0f else 1f)
+                animate(Animation.easeOut(0.25f), dismissing())
+            }
+            Text {
+                attr {
+                    text(notice()?.message.orEmpty())
+                    fontSize(busHomePx(12f))
+                    lineHeight(busHomePx(17f))
+                    color(if (notice()?.kind == BusConnectionNoticeKind.Upgrade ||
+                        notice()?.kind == BusConnectionNoticeKind.Removed
+                    ) palette.error else palette.textSecondary)
+                    flex(1f)
+                }
+            }
+            vif({ notice()?.action?.isNotBlank() == true }) {
+                View {
+                    attr {
+                        marginLeft(busHomePx(12f))
+                        paddingLeft(busHomePx(4f))
+                        paddingRight(busHomePx(4f))
+                        paddingTop(busHomePx(3f))
+                        paddingBottom(busHomePx(3f))
+                    }
+                    Text {
+                        attr {
+                            text(notice()?.action.orEmpty())
+                            fontSize(busHomePx(12f))
+                            fontWeightBold()
+                            color(palette.textPrimary)
+                        }
+                    }
+                    event { click { onAction() } }
+                }
+            }
         }
     }
 }
@@ -674,7 +862,7 @@ internal fun ViewContainer<*, *>.BusHomeSettingsEntry(
  */
 internal fun ViewContainer<*, *>.BusHomeListControls(
     controlsWidth: Float,
-    viewMode: String,
+    viewMode: () -> String,
     palette: BusHomePalette,
     agents: List<BusHomeAgent>,
     selectedKeys: Set<String>,
@@ -693,18 +881,22 @@ internal fun ViewContainer<*, *>.BusHomeListControls(
             justifyContentSpaceBetween()
             marginTop(BusHomeTokens.gapControl)
         }
-        if (viewMode == BUS_VIEW_APPROVAL) {
-            // 审批视图：分段换成标题，右侧头像栈保留（对照 approval-v84）
-            Text {
-                attr {
-                    text("待处理 · ${approveCount()}")
-                    fontSize(BusHomeTokens.fontSizeTitle)
-                    fontWeightBold()
-                    color(palette.textPrimary)
+        // 只让左侧这一段跟着视图模式重建：头像栈是静态资源，
+        // 跟着整页 vbind 一起重建会重新解码，切 tab 时闪一下
+        vbind({ viewMode() }) {
+            if (viewMode() == BUS_VIEW_APPROVAL) {
+                // 审批视图：分段换成标题，右侧头像栈保留
+                Text {
+                    attr {
+                        text("待处理 · ${approveCount()}")
+                        fontSize(BusHomeTokens.fontSizeTitle)
+                        fontWeightBold()
+                        color(palette.textPrimary)
+                    }
                 }
+            } else {
+                BusHomeViewSegment(viewMode = viewMode(), palette = palette, onSelect = onSelectView)
             }
-        } else {
-            BusHomeViewSegment(viewMode = viewMode, palette = palette, onSelect = onSelectView)
         }
         if (agents.isEmpty()) {
             // 没有 Agent 数据时不露出一排空圈，也不挂点击（面板里同样没有可选项）。
@@ -919,19 +1111,25 @@ internal fun ViewContainer<*, *>.BusHomeTaskList(
     initialRenderRows: Int,
     maxRenderedRows: Int,
     preloadHeight: Float,
+    initialContentOffset: Float,
     onScrollY: (Float) -> Unit,
+    swipeState: BusTaskSwipeState,
+    swipeRevision: () -> Int,
     onOpenTask: (BusHomeTask) -> Unit,
+    onRemoveTask: (BusHomeTask) -> Unit,
     unread: (BusHomeTask) -> Boolean,
     agentError: (BusHomeTask) -> Boolean,
     onToggleGroup: (String, Boolean) -> Unit,
     onGroupMenu: (BusHomeProjectGroup) -> Unit,
 ) {
+    var taskListRef: ViewRef<ListView<*, *>>? = null
     View {
         attr {
             flex(1f)
             flexDirectionColumn()
         }
         List {
+            ref { listRef -> taskListRef = listRef }
             attr {
                 flex(1f)
                 showScrollerIndicator(false)
@@ -939,9 +1137,22 @@ internal fun ViewContainer<*, *>.BusHomeTaskList(
                 preloadViewDistance(preloadHeight)
             }
             event {
-                scroll { params -> onScrollY(params.offsetY) }
+                didAppear {
+                    if (initialContentOffset > 0f) {
+                        setTimeout(pagerId, 0) {
+                            taskListRef?.view?.setContentOffset(0f, initialContentOffset, false)
+                        }
+                    }
+                }
+                scroll { params ->
+                    swipeState.closeAll()
+                    onScrollY(params.offsetY)
+                }
                 // 同上：回弹落定后补判一次，避免渐隐条在列表贴顶时残留
-                scrollEnd { params -> onScrollY(params.offsetY) }
+                scrollEnd { params ->
+                    swipeState.closeAll()
+                    onScrollY(params.offsetY)
+                }
             }
             vforLazy({ rows }, maxLoadItem = maxRenderedRows) { row, _, _ ->
                 BusTaskAreaRowView(
@@ -949,7 +1160,10 @@ internal fun ViewContainer<*, *>.BusHomeTaskList(
                     cardWidth = cardWidth,
                     rowWidth = rowWidth,
                     palette = palette,
+                    swipeState = swipeState,
+                    swipeRevision = swipeRevision,
                     onOpenTask = onOpenTask,
+                    onRemoveTask = onRemoveTask,
                     unread = unread,
                     agentError = agentError,
                     onToggleGroup = onToggleGroup,
@@ -994,24 +1208,80 @@ private fun ViewContainer<*, *>.BusTaskAreaRowView(
     cardWidth: Float,
     rowWidth: Float,
     palette: BusHomePalette,
+    swipeState: BusTaskSwipeState,
+    swipeRevision: () -> Int,
     onOpenTask: (BusHomeTask) -> Unit,
+    onRemoveTask: (BusHomeTask) -> Unit,
     unread: (BusHomeTask) -> Boolean,
     agentError: (BusHomeTask) -> Boolean,
     onToggleGroup: (String, Boolean) -> Unit,
     onGroupMenu: (BusHomeProjectGroup) -> Unit,
 ) {
+    val swipeKey = if (row is BusTaskAreaRow.Task) busTaskSwipeKey(row.task) else ""
+    var gestureAxis = BUS_TASK_SWIPE_AXIS_NONE
+    var gestureStartX = 0f
+    var gestureStartY = 0f
+    var gestureStartOffset = 0f
+    var suppressClick = false
+    val onTaskPan: (PanGestureParams) -> Unit = { params ->
+        if (params.isStart) {
+            gestureAxis = BUS_TASK_SWIPE_AXIS_NONE
+            gestureStartX = params.pageX
+            gestureStartY = params.pageY
+            gestureStartOffset = swipeState.offset(swipeKey)
+            suppressClick = false
+        } else if (params.isMove) {
+            val dx = params.pageX - gestureStartX
+            val dy = params.pageY - gestureStartY
+            if (gestureAxis == BUS_TASK_SWIPE_AXIS_NONE) {
+                gestureAxis = busTaskSwipeAxis(
+                    dx,
+                    dy,
+                    BusHomeSectionTokens.swipeTouchSlop,
+                )
+                if (gestureAxis == BUS_TASK_SWIPE_AXIS_HORIZONTAL) {
+                    swipeState.begin(swipeKey, gestureStartOffset)
+                }
+            }
+            if (gestureAxis == BUS_TASK_SWIPE_AXIS_HORIZONTAL) {
+                swipeState.move(
+                    swipeKey,
+                    busTaskSwipeOffset(
+                        gestureStartOffset,
+                        dx,
+                        BusHomeSectionTokens.swipeActionWidth,
+                    ),
+                )
+            }
+        } else if (params.isEnd && gestureAxis == BUS_TASK_SWIPE_AXIS_HORIZONTAL) {
+            val offset = swipeState.offset(swipeKey)
+            swipeState.snap(
+                swipeKey,
+                busTaskSwipeTarget(offset, BusHomeSectionTokens.swipeActionWidth),
+            )
+            // pan 结束后平台可能再补一次 click；只吞掉这一次，不吞后续正常点按
+            suppressClick = true
+            setTimeout(pagerId, 300) { suppressClick = false }
+        }
+    }
     View {
         attr {
             width(cardWidth)
             marginLeft(BusHomeTokens.spacePage)
             marginRight(BusHomeTokens.spacePage)
             flexDirectionColumn()
-            backgroundColor(palette.surface)
+            // 外层只负责裁切和露出操作区，前景层保持原行高，所以左滑不会挤动后续行
+            overflow(true)
+            if (swipeKey.isNotEmpty()) {
+                swipeRevision()
+                val offset = swipeState.offset(swipeKey)
+                backgroundColor(
+                    if (offset < -0.5f) palette.errorFill else busTaskSwipeForeground(palette),
+                )
+            } else {
+                backgroundColor(palette.surface)
+            }
             borderRadius(busTaskAreaCardRadius(row))
-            paddingLeft(BusHomeSectionTokens.cardPaddingHorizontal)
-            paddingRight(BusHomeSectionTokens.cardPaddingHorizontal)
-            paddingTop(if (row.cardFirst) BusHomeSectionTokens.cardPaddingTop else 0f)
-            paddingBottom(if (row.cardLast) busTaskAreaCardPaddingBottom(row) else 0f)
             marginTop(if (row.listFirst) BusHomeTokens.spaceListTop else 0f)
             marginBottom(busTaskAreaCardBottomGap(row))
             // 投影只挂卡的首尾片段：中段也投的话相邻行之间会压出一道灰带
@@ -1026,35 +1296,111 @@ private fun ViewContainer<*, *>.BusTaskAreaRowView(
                 )
             }
         }
-        if (row is BusTaskAreaRow.GroupHeader) {
-            // 整张分组卡都可点；传目标状态而不是取反，重复触发也不会互相抵消
-            event {
-                click { onToggleGroup(row.group.collapseKey(), !row.expanded) }
-                longPress { params ->
-                    if (params.isStart && row.showMenu) onGroupMenu(row.group)
+        View {
+            attr {
+                width(cardWidth)
+                flexDirectionColumn()
+                if (swipeKey.isNotEmpty()) {
+                    swipeRevision()
+                    val offset = swipeState.offset(swipeKey)
+                    // 滑动时左角变方，圆角仍由外层裁切；关闭时恢复卡片的逐段圆角
+                    borderRadius(
+                        if (offset == 0f) {
+                            busTaskAreaCardRadius(row)
+                        } else {
+                            BorderRectRadius(0f, 0f, 0f, 0f)
+                        },
+                    )
+                    // 浅色 surface 含透明度，直接盖到红色操作区上会透色；前景用压合后的实底
+                    backgroundColor(busTaskSwipeForeground(palette))
+                    if (!swipeState.isDragging(swipeKey)) {
+                        animation(Animation.easeOut(0.18f), offset)
+                    }
+                    // 直接按前景宽度换算，避开 offsetX 在帧任务里再次按宽度归一化
+                    transform(Translate(offset / cardWidth.coerceAtLeast(0.01f)))
+                } else {
+                    backgroundColor(Color(0x00000000))
+                }
+                paddingLeft(BusHomeSectionTokens.cardPaddingHorizontal)
+                paddingRight(BusHomeSectionTokens.cardPaddingHorizontal)
+                paddingTop(if (row.cardFirst) BusHomeSectionTokens.cardPaddingTop else 0f)
+                paddingBottom(if (row.cardLast) busTaskAreaCardPaddingBottom(row) else 0f)
+            }
+            if (row is BusTaskAreaRow.GroupHeader) {
+                // 整张分组卡都可点；传目标状态而不是取反，重复触发也不会互相抵消
+                event {
+                    click { onToggleGroup(row.group.collapseKey(), !row.expanded) }
+                    longPress { params ->
+                        if (params.isStart && row.showMenu) onGroupMenu(row.group)
+                    }
+                }
+            }
+            when (row) {
+                is BusTaskAreaRow.Task -> BusTaskRowContent(
+                    task = row.task,
+                    rowWidth = rowWidth,
+                    dense = row.dense,
+                    palette = palette,
+                    unread = { unread(row.task) },
+                    agentError = { agentError(row.task) },
+                    onClick = { params ->
+                        when {
+                            suppressClick -> suppressClick = false
+                            swipeState.offset(swipeKey) != 0f && busTaskSwipeTapIsRemove(
+                                pageX = params.pageX,
+                                cardLeft = BusHomeTokens.spacePage,
+                                cardWidth = cardWidth,
+                                actionWidth = BusHomeSectionTokens.swipeActionWidth,
+                            ) -> onRemoveTask(row.task)
+                            swipeState.offset(swipeKey) != 0f -> swipeState.closeAll()
+                            else -> onOpenTask(row.task)
+                        }
+                    },
+                    onPan = onTaskPan,
+                )
+
+                is BusTaskAreaRow.GroupHeader -> BusProjectHeaderContent(
+                    row = row,
+                    rowWidth = rowWidth,
+                    palette = palette,
+                    onToggle = { onToggleGroup(row.group.collapseKey(), !row.expanded) },
+                )
+            }
+        }
+        if (row is BusTaskAreaRow.Task) {
+            // 操作区必须排在前景之后：前景 transform 后，原生命中框仍停在原始位置，
+            // 若操作区在底层，露出的粉色区域会被前景截走，只有最右侧空白可点
+            View {
+                attr {
+                    positionType(FlexPositionType.ABSOLUTE)
+                    top(0f)
+                    bottom(0f)
+                    right(0f)
+                    width(BusHomeSectionTokens.swipeActionWidth)
+                    alignItemsCenter()
+                    justifyContentCenter()
+                    swipeRevision()
+                    visibility(swipeState.offset(swipeKey) < -0.5f)
+                }
+                event { click { onRemoveTask(row.task) } }
+                Text {
+                    attr {
+                        text("移除")
+                        fontSize(BusHomeTokens.fontSizeBody)
+                        fontWeightBold()
+                        color(palette.error)
+                        accessibility("从列表移除")
+                    }
+                    event { click { onRemoveTask(row.task) } }
                 }
             }
         }
-        when (row) {
-            is BusTaskAreaRow.Task -> BusTaskRowContent(
-                task = row.task,
-                rowWidth = rowWidth,
-                dense = row.dense,
-                palette = palette,
-                unread = { unread(row.task) },
-                agentError = { agentError(row.task) },
-                onClick = { onOpenTask(row.task) },
-            )
-
-            is BusTaskAreaRow.GroupHeader -> BusProjectHeaderContent(
-                row = row,
-                rowWidth = rowWidth,
-                palette = palette,
-                onToggle = { onToggleGroup(row.group.collapseKey(), !row.expanded) },
-            )
-        }
     }
 }
+
+/** 浅色卡片原底 rgba(255,255,255,.94) 压到 #F4F4F6 后约等于 #FEFEFE */
+private fun busTaskSwipeForeground(palette: BusHomePalette): Color =
+    if (palette.isDark) palette.surface else Color(0xFFFEFEFE)
 
 /** 卡首尾片段的圆角；单独一行成卡时四角全圆 */
 internal fun busTaskAreaCardRadius(row: BusTaskAreaRow): BorderRectRadius {
@@ -1081,6 +1427,33 @@ internal fun busTaskAreaCardBottomGap(row: BusTaskAreaRow): Float = when {
     else -> 0f
 }
 
+/** 未读点占所在行尾部 12；放在副标题行时不参与标题和时间布局 */
+private fun ViewContainer<*, *>.BusTaskUnreadTrail(
+    palette: BusHomePalette,
+    visible: () -> Boolean,
+) {
+    View {
+        attr {
+            width(BusHomeSectionTokens.unreadTrailWidth)
+            alignItemsFlexEnd()
+            justifyContentCenter()
+            // 常驻节点随前景一起 transform，避免条件子树动态插入后未读点留在原位
+            visibility(visible())
+        }
+        View {
+            attr {
+                size(
+                    BusHomeSectionTokens.unreadDotSize,
+                    BusHomeSectionTokens.unreadDotSize,
+                )
+                borderRadius(BusHomeSectionTokens.unreadDotSize / 2f)
+                backgroundColor(palette.unreadDot)
+                accessibility("未读")
+            }
+        }
+    }
+}
+
 /** 任务行内容：标题/时间 + 状态点与摘要；Agent 由副行文字表达，不再重复头像 */
 private fun ViewContainer<*, *>.BusTaskRowContent(
     task: BusHomeTask,
@@ -1089,7 +1462,8 @@ private fun ViewContainer<*, *>.BusTaskRowContent(
     palette: BusHomePalette,
     unread: () -> Boolean,
     agentError: () -> Boolean,
-    onClick: () -> Unit,
+    onClick: (ClickParams) -> Unit,
+    onPan: (PanGestureParams) -> Unit,
 ) {
     val status = busTaskRowStatus(task.status, task.statusLabel)
     val verticalPadding = if (dense || !task.pending) {
@@ -1100,17 +1474,22 @@ private fun ViewContainer<*, *>.BusTaskRowContent(
     View {
         attr {
             width(rowWidth)
-            flexDirectionRow()
-            alignItemsFlexStart()
+            flexDirectionColumn()
             paddingTop(verticalPadding)
             paddingBottom(verticalPadding)
         }
-        event { click { onClick() } }
+        event {
+            click { params -> onClick(params) }
+            pan(onPan)
+        }
         View {
             attr {
-                flex(1f)
+                width(rowWidth)
                 flexDirectionColumn()
             }
+            val summary = busTaskRowSummaryText(task)
+            // 项目视图的 dense 行不显示 Agent；completed 又去掉了状态，摘要为空时整行 meta 没有内容
+            val showMeta = busTaskShowsStatus(task.status) || !dense || summary.isNotBlank()
             View {
                 attr {
                     flexDirectionRow()
@@ -1137,10 +1516,11 @@ private fun ViewContainer<*, *>.BusTaskRowContent(
                         marginLeft(BusHomeTokens.gapControl)
                     }
                 }
+                // 没有副标题的已完成行把未读点放回标题行，避免整行高度变化
+                if (!showMeta) {
+                    BusTaskUnreadTrail(palette, unread)
+                }
             }
-            val summary = busTaskRowSummaryText(task)
-            // 项目视图的 dense 行不显示 Agent；completed 又去掉了状态，摘要为空时整行 meta 没有内容
-            val showMeta = busTaskShowsStatus(task.status) || !dense || summary.isNotBlank()
             if (showMeta) {
                 View {
                     attr {
@@ -1207,26 +1587,16 @@ private fun ViewContainer<*, *>.BusTaskRowContent(
                                 textOverFlowTail()
                             }
                         }
+                    } else {
+                        // 摘要为空时也要把未读点留在行尾，不能紧跟 Agent 文字
+                        View {
+                            attr {
+                                flex(1f)
+                            }
+                        }
                     }
-                }
-            }
-        }
-        // 只有未读时才占行尾 12：已读行左右留白一致，不留下一条空槽
-        vif({ unread() }) {
-            View {
-                attr {
-                    width(BusHomeSectionTokens.unreadTrailWidth)
-                    alignSelfCenter()
-                    alignItemsFlexEnd()
-                    justifyContentCenter()
-                }
-                View {
-                    attr {
-                        size(BusHomeSectionTokens.unreadDotSize, BusHomeSectionTokens.unreadDotSize)
-                        borderRadius(BusHomeSectionTokens.unreadDotSize / 2f)
-                        backgroundColor(palette.unreadDot)
-                        accessibility("未读")
-                    }
+                    // 未读点与副标题同一行，标题和时间保持整行宽度
+                    BusTaskUnreadTrail(palette, unread)
                 }
             }
         }
@@ -1565,6 +1935,66 @@ internal fun ViewContainer<*, *>.BusHomeBottomBar(
                     size(BusHomeSectionTokens.fabIconSize, BusHomeSectionTokens.fabIconSize)
                     tintColor(if (fabEnabled) palette.textPrimary else palette.textTertiary)
                 }
+            }
+        }
+    }
+}
+
+/** FR-5.6：移除后的 3 秒本机撤销条，悬在胶囊与 FAB 上方，不改变列表和输入框位置 */
+internal fun ViewContainer<*, *>.BusHomeRemoveUndoBar(
+    pageWidth: Float,
+    palette: BusHomePalette,
+    visible: () -> Boolean,
+    onUndo: () -> Unit,
+) {
+    View {
+        attr {
+            positionType(FlexPositionType.ABSOLUTE)
+            left(BusHomeTokens.spacePage)
+            right(BusHomeTokens.spacePage)
+            bottom(
+                maxOf(BusHomeTokens.capsuleBottomInset, pagerData.safeAreaInsets.bottom) +
+                    maxOf(BusHomeTokens.capsuleHeight, BusHomeTokens.fabSize) +
+                    BusHomeSectionTokens.removeUndoGap,
+            )
+            width(pageWidth - BusHomeTokens.spacePage * 2f)
+            height(BusHomeSectionTokens.removeUndoHeight)
+            flexDirectionRow()
+            alignItemsCenter()
+            // 常驻节点保证动态提示出现后仍能命中点击，不被下方列表穿透
+            visibility(visible())
+            borderRadius(busHomePx(14f))
+            backgroundColor(if (palette.isDark) palette.sheet else Color(0xFFFFFFFF))
+            boxShadow(
+                BoxShadow(
+                    0f,
+                    BusHomeSectionTokens.fabShadowY,
+                    BusHomeSectionTokens.fabShadowBlur,
+                    BusHomeTokens.fabShadow,
+                    fill = false,
+                ),
+            )
+            paddingLeft(busHomePx(16f))
+            paddingRight(busHomePx(16f))
+        }
+        event { click { onUndo() } }
+        Text {
+            attr {
+                text("已移除")
+                fontSize(BusHomeTokens.fontSizeBody)
+                fontWeightMedium()
+                color(palette.textSecondary)
+                flex(1f)
+            }
+        }
+        Text {
+            attr {
+                text("撤销")
+                fontSize(BusHomeTokens.fontSizeBody)
+                fontWeightBold()
+                color(palette.textPrimary)
+                marginLeft(BusHomeTokens.gapControl)
+                accessibility("撤销移除")
             }
         }
     }

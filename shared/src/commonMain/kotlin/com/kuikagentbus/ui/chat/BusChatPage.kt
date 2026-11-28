@@ -5,22 +5,47 @@ import com.kuikagentbus.base.BridgeModule
 import com.kuikagentbus.protocol.BUS_DELETE_TASK_CONFIRM_MESSAGE
 import com.kuikagentbus.protocol.BUS_DELETE_TASK_CONFIRM_TITLE
 import com.kuikagentbus.protocol.BUS_UPLOAD_MAX_IMAGES
+import com.kuikagentbus.protocol.BusCache
+import com.kuikagentbus.protocol.BusCommand
+import com.kuikagentbus.protocol.BusCommands
+import com.kuikagentbus.protocol.BusLocalHiddenTasks
 import com.kuikagentbus.protocol.BusUploadAttachment
+import com.kuikagentbus.protocol.DshLocalBusSnapshotCache
 import com.kuikagentbus.protocol.busCanDeleteTask
 import com.kuikagentbus.protocol.busUploadContentTypeAllowed
 import com.kuikagentbus.protocol.busUploadFileTypeAllowed
 import com.kuikagentbus.protocol.busUploadSizeAllowed
 import com.kuikagentbus.data.connection.DshRelayModule
+import com.kuikagentbus.data.connection.DshRelayPhase
 import com.kuikagentbus.data.message.DshMessage
 import com.kuikagentbus.data.message.DshMessageAttachment
 import com.kuikagentbus.data.message.DshMessageFileRef
+import com.kuikagentbus.data.message.DshMessageRole
 import com.kuikagentbus.data.storage.DshLocalStore
 import com.kuikagentbus.data.storage.createDshLocalStore
 import com.kuikagentbus.platform.currentTimeMillis
 import com.kuikagentbus.theme.DshColorTokens
 import com.kuikagentbus.ui.dshTopInset
 import com.kuikagentbus.ui.home.BusAgentVisuals
+import com.kuikagentbus.ui.home.BusApprovalPhase
+import com.kuikagentbus.ui.home.BusApprovalRequestState
 import com.kuikagentbus.ui.home.BusHomeModelOption
+import com.kuikagentbus.ui.home.busApprovalAnswers
+import com.kuikagentbus.ui.home.busApprovalBeginAnswer
+import com.kuikagentbus.ui.home.busApprovalBusyAfterRequestChange
+import com.kuikagentbus.ui.home.busApprovalBusyAfterResult
+import com.kuikagentbus.ui.home.busApprovalCanAnswer
+import com.kuikagentbus.ui.home.busApprovalContentKey
+import com.kuikagentbus.ui.home.busApprovalFinishAnswer
+import com.kuikagentbus.ui.home.busApprovalHasSelection
+import com.kuikagentbus.ui.home.busApprovalNotice
+import com.kuikagentbus.ui.home.busApprovalObserveContent
+import com.kuikagentbus.ui.home.busApprovalObserveRequest
+import com.kuikagentbus.ui.home.busApprovalQuickSend
+import com.kuikagentbus.ui.home.busApprovalRequiresDirectReply
+import com.kuikagentbus.ui.home.busApprovalSeedSelection
+import com.kuikagentbus.ui.home.busApprovalSelectionKey
+import com.kuikagentbus.ui.home.busApprovalToggleOption
 import com.kuikagentbus.ui.home.taskStatusLabel
 import com.kuikagentbus.ui.session.DshSessionConfirmDialog
 import com.kuikagentbus.ui.rendering.DshTextInputDialog
@@ -41,11 +66,10 @@ import com.tencent.kuikly.core.nvi.serialization.json.JSONObject
 import com.tencent.kuikly.core.reactive.handler.observable
 import com.tencent.kuikly.core.reactive.handler.observableList
 import com.tencent.kuikly.core.timer.setTimeout
-import com.tencent.kuikly.core.views.Input
-import com.tencent.kuikly.core.views.InputView
 import com.tencent.kuikly.core.views.List
 import com.tencent.kuikly.core.views.ListView
 import com.tencent.kuikly.core.views.Text
+import com.tencent.kuikly.core.views.TextAreaView
 import com.tencent.kuikly.core.views.View
 
 /**
@@ -67,8 +91,15 @@ private sealed class BusChatFeedItem {
         override val key: String = "hint"
     }
 
-    data class MessageRow(val row: BusChatRow) : BusChatFeedItem() {
-        override val key: String = row.key
+    data class MessageRow(
+        val row: BusChatRow,
+        val delivery: BusChatDeliveryMessage? = null,
+    ) : BusChatFeedItem() {
+        override val key: String = if (delivery == null) row.key else "${row.key}:${delivery.status}"
+    }
+
+    data class HistoryNotice(val notice: BusChatHistoryNotice) : BusChatFeedItem() {
+        override val key: String = "history-${notice.name}"
     }
 
     data object Streaming : BusChatFeedItem() {
@@ -112,6 +143,9 @@ internal class BusChatPage : BasePager() {
     private var newProjectError by observable("")
     private var modelId by observable("")
     private var effort by observable("")
+    /** 最近一次任务快照里的模型与强度，明确拒绝时用它恢复标签 */
+    private var taskModelId = ""
+    private var taskEffort = ""
     private var autoApprove by observable(false)
     private var canAutoApprove by observable(false)
     /** 用户刚选的模型 / 强度 / 自动批准：随下一条消息发出，快照回来前不被覆盖 */
@@ -123,16 +157,17 @@ internal class BusChatPage : BasePager() {
     private var status by observable("")
     private var statusLabel by observable("")
     private var controllable by observable(true)
+    private var computerOnline by observable(true)
     private var canDeleteTasks by observable(false)
     private var showDeleteConfirm by observable(false)
     private var deleteBusy by observable(false)
     private var deleteError by observable("")
-    private var showRemoveConfirm by observable(false)
     private var draft by observable("")
     /** FR-9.1：还没发出去的图，状态和 artifactId 都在这里 */
     private val pendingImages by observableList<BusChatPendingImage>()
     private var pendingImageSeq = 0L
     private var sending by observable(false)
+    private var sendOperation: BusChatSendOperation? = null
     private var error by observable("")
     private var loading by observable(false)
     private var hasMore by observable(false)
@@ -141,18 +176,22 @@ internal class BusChatPage : BasePager() {
     private var keyboardHeight by observable(0f)
     private var inputFocused by observable(false)
     private var focusBeforeSheet = false
-    private var keyboardScrollToken = 0
     private var bridgeModule: BridgeModule? = null
     private var pendingRequest by observable<BusChatPendingRequest?>(null)
-    private var requestBusy by observable(false)
+    private var approvalState by observable(BusApprovalRequestState(""))
+    private var approvalDecision by observable<Boolean?>(null)
+    private var approvalExpanded by observable(false)
+    private var requestBusyId by observable("")
     private var requestError by observable("")
-    private var answeredRequestId by observable("")
     private var answerSelection by observable<Map<String, List<String>>>(emptyMap())
     private var showAutoApproveConfirm by observable(false)
     private var autoApproveExplained = false
     /** FR-8.5：首次对这台电脑上的这个 Agent 发任务前要确认一次 */
     private var showChatConsent by observable(false)
     private var store: DshLocalStore? = null
+    private var localHidden: BusLocalHiddenTasks? = null
+    private var hostId = ""
+    private var taskUpdatedAt = ""
     /** 草稿态的 chips 只有用户主动选过才回显名字 */
     private var workspacePicked by observable(false)
     private var agentPicked by observable(false)
@@ -166,15 +205,32 @@ internal class BusChatPage : BasePager() {
     private var expandedToolsKey by observable("")
     private var stepIndex by observable(0)
     private var stepTitle by observable("")
-    private var listScrolled by observable(false)
     private var atBottom by observable(true)
     private var toast by observable("")
     private val stepTools by observableList<DshMessage>()
 
     private val messages by observableList<DshMessage>()
+    private var deliveryState by observable(BusChatDeliveryState())
+    private var deliverySeq = 0L
+    private val deliveryCommands = mutableMapOf<String, BusCommand>()
+    private val deliveryStaged = mutableMapOf<String, BusChatStagedSelection>()
+    /** 电脑明确拒绝的命令不能复用旧 id，否则 Host 会再次返回旧回执 */
+    private val deliveryHostRejected = mutableSetOf<String>()
+    /** 服务端历史先到时，迟到回执不能把已确认消息改回失败 */
+    private val confirmedDeliveries = mutableSetOf<String>()
     private val chatRows by observableList<BusChatRow>()
     private val feedRows by observableList<BusChatFeedItem>()
+    /** 列表里有没有内容：玻璃顶栏用它决定要不要实底 */
+    private var hasFeed by observable(false)
+    /** 输入框长高时的落底节流：连续敲字只保留最后一次 */
+    private var bottomScrollToken = 0
+    /** 用户还停在底部：键盘/输入框把可视区挤矮不算离开 */
+    private var pinToBottom = false
+    private var lastListOffsetY = 0f
+    private var lastContentHeight = 0f
+    private var autoPinTries = 0
     private val models by observableList<BusHomeModelOption>()
+    private var modelSelectionAvailable by observable(false)
     private val agents by observableList<BusChatAgentOption>()
     private val artifacts by observableList<BusChatArtifact>()
     private val skills by observableList<BusChatSkill>()
@@ -206,11 +262,14 @@ internal class BusChatPage : BasePager() {
     private val fileIdMaxAttempts = 8
 
     private var chatSource: ConversationSource? = null
-    private var inputView: InputView? = null
+    private var inputView: TextAreaView? = null
     private var chatListRef: ViewRef<ListView<*, *>>? = null
     private var alive = true
     private var lastFetchAt = 0L
+    private var recordsStale by observable(false)
+    private var historyPageGeneration = 0L
     private var lastStatus = ""
+    private var runningRound = 0L
 
     override fun created() {
         super.created()
@@ -225,7 +284,6 @@ internal class BusChatPage : BasePager() {
                     showNewProjectDialog -> showNewProjectDialog = false
                     showChatConsent -> showChatConsent = false
                     showAutoApproveConfirm -> showAutoApproveConfirm = false
-                    showRemoveConfirm -> showRemoveConfirm = false
                     showDeleteConfirm -> showDeleteConfirm = false
                     showMenu -> showMenu = false
                     // 单步详情返回上一层列表，而不是直接关掉整个面板
@@ -241,6 +299,8 @@ internal class BusChatPage : BasePager() {
         val params = pageData.params
         taskId = params.optString("taskId")
         computerAgentId = params.optString("agentId")
+        hostId = params.optString("hostId")
+        taskUpdatedAt = params.optString("updatedAt")
         sourceKind = params.optString("source")
         connectorId = params.optString("connectorId")
         agentKey = params.optString("agentKey")
@@ -252,6 +312,7 @@ internal class BusChatPage : BasePager() {
         } else {
             runCatching { createDshLocalStore("$databaseDir/dsh.db", null) }.getOrNull()
         }
+        localHidden = store?.let { BusLocalHiddenTasks(DshLocalBusSnapshotCache(it)) }
         projectPath = params.optString("projectPath")
         projectName = params.optString("projectName")
         projectsRoot = params.optString("projectsRoot")
@@ -264,8 +325,34 @@ internal class BusChatPage : BasePager() {
         controllable = params.optString("controllable") != "false"
 
         val relay = acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME)
-        val source: ConversationSource = BusChatSource(relay, pagerId)
+        if (hostId.isBlank()) {
+            hostId = runCatching { store?.loadRelayProfile()?.hostId }.getOrNull().orEmpty()
+                .ifBlank { runCatching { relay.status().hostId }.getOrNull().orEmpty() }
+                .ifBlank { computerAgentId }
+        }
+        // 首页离线时用的是本机快照缓存；新建任务页也要能读到同一份，
+        // 否则实时快照为空就会出现「首页有 Agent、选择器里一个都没有」
+        val cachedHostIds = listOf(
+            hostId,
+            runCatching { store?.loadRelayProfile()?.hostId }.getOrNull().orEmpty(),
+            computerAgentId,
+        ).filter { it.isNotBlank() }.distinct()
+        val chatCache = store?.let { local ->
+            BusCache(DshLocalBusSnapshotCache(local), nowIso = { BusCommands.createdAt() })
+        }
+        val source: ConversationSource = BusChatSource(relay, pagerId) {
+            chatCache?.let { cache ->
+                cachedHostIds.firstNotNullOfOrNull { cache.load(it)?.snapshot?.toString() }
+            }
+        }
         chatSource = source
+        computerOnline = source.isConnected()
+        relay.subscribe { state ->
+            if (!alive) return@subscribe
+            setTimeout(pagerId, 0) {
+                if (alive) applyComputerOnline(state.phase == DshRelayPhase.READY)
+            }
+        }
         agents.clear()
         agents.addAll(source.agents())
         // 首页没给 Agent 时选第一个可启动的；给了就把它作为默认选中
@@ -279,10 +366,15 @@ internal class BusChatPage : BasePager() {
             }
             canAutoApprove = current.canAutoApprove
         }
-        source.models(agentKey).let { list ->
-            models.clear()
-            models.addAll(list)
-        }
+        val initialModels = busChatModelRefresh(
+            known = models.toList(),
+            incoming = source.models(agentKey),
+            selectedId = stagedModel(),
+            selectedEffort = stagedEffortValue(),
+        )
+        models.clear()
+        models.addAll(initialModels.models)
+        modelSelectionAvailable = initialModels.available
         if (taskId.isEmpty()) {
             // 新建任务的默认项目 / Agent 直接显示成已选中，不让用户以为还没选
             agentPicked = agentKey.isNotBlank()
@@ -297,9 +389,12 @@ internal class BusChatPage : BasePager() {
             artifacts.addAll(busChatListableArtifacts(source.artifacts(taskId)))
         }
         if (taskId.isNotEmpty()) {
-            loading = true
+            loading = computerOnline
             applyHistory()
-            fetchMessages(force = true)
+            if (computerOnline) {
+                observeHistory()
+                fetchMessages(force = true, newGeneration = true)
+            }
         }
         refreshFeed()
         pollTask()
@@ -314,6 +409,8 @@ internal class BusChatPage : BasePager() {
 
     override fun pageWillDestroy() {
         alive = false
+        invalidateHistory()
+        chatSource = null
         inputFocused = false
         keyboardHeight = 0f
         bridgeModule = null
@@ -340,7 +437,6 @@ internal class BusChatPage : BasePager() {
         showNewProjectDialog ||
             showChatConsent ||
             showAutoApproveConfirm ||
-            showRemoveConfirm ||
             showDeleteConfirm ||
             sheet != BusChatSheetKind.NONE
 
@@ -357,25 +453,81 @@ internal class BusChatPage : BasePager() {
      * 确认弹窗用遮罩结果色；底部面板直接用面板底色，让面板看起来一直铺到屏幕底，不露背景条
      */
     private fun overlayDimColor(): Long {
-        val dialogOnTop = showNewProjectDialog || showChatConsent || showAutoApproveConfirm || showRemoveConfirm || showDeleteConfirm
+        val dialogOnTop = showNewProjectDialog || showChatConsent || showAutoApproveConfirm || showDeleteConfirm
         if (dialogOnTop) {
             return if (themeColors.isDark) 0xFF0D0D0EL else 0xFF929296L
         }
         return busChatPalette(themeColors).sheet.hexColor
     }
 
+    private fun observeHistory() {
+        val source = chatSource ?: return
+        if (!source.isConnected() || computerAgentId.isBlank() || taskId.isBlank()) return
+        val generation = ++historyPageGeneration
+        val expectedAgentId = computerAgentId
+        val expectedTaskId = taskId
+        source.observeHistory(
+            agentId = expectedAgentId,
+            taskId = expectedTaskId,
+            onUpdated = {
+                if (!alive || generation != historyPageGeneration ||
+                    taskId != expectedTaskId || computerAgentId != expectedAgentId
+                ) return@observeHistory
+                recordsStale = false
+                loading = false
+            },
+            onTimeout = {
+                if (!alive || generation != historyPageGeneration ||
+                    taskId != expectedTaskId || computerAgentId != expectedAgentId
+                ) return@observeHistory
+                // 不清 messages：15 秒没等到新 revision 时继续展示上次已应用的缓存
+                recordsStale = true
+                loading = false
+            },
+        )
+    }
+
+    private fun invalidateHistory() {
+        historyPageGeneration++
+        lastFetchAt = 0L
+        chatSource?.resetHistory()
+    }
+
     private fun applyHistory() {
-        val history = chatSource?.history(taskId) ?: return
+        if (!alive || taskId.isBlank() || computerAgentId.isBlank()) return
+        val history = chatSource?.history(computerAgentId, taskId) ?: return
         hasMore = history.hasMore
-        if (history.messages == messages.toList()) {
-            loading = false
-            return
+        val waitingForReceipt = deliveryState.optimisticMessages
+            .filter { it.status == BusChatDeliveryStatus.Sending }
+            .mapTo(HashSet()) { it.message.id }
+        deliveryState = busChatDeliveryReplaceTaskMessages(deliveryState, history.messages)
+        val nextOptimisticIds = deliveryState.optimisticMessages.mapTo(HashSet()) { it.message.id }
+        val newlyConfirmed = waitingForReceipt
+            .filter { it !in nextOptimisticIds && it !in confirmedDeliveries }
+            .toSet()
+        // 只记录等回执的气泡；已成功回执的 Sent 项不会再迟到改状态
+        confirmedDeliveries.addAll(waitingForReceipt - nextOptimisticIds)
+        if (newlyConfirmed.isNotEmpty()) {
+            val nextOperation = busChatSendConfirmed(sendOperation, newlyConfirmed)
+            if (nextOperation != sendOperation) {
+                sendOperation = nextOperation
+                sending = nextOperation != null
+            }
         }
-        messages.clear()
-        messages.addAll(history.messages)
-        refreshChatRows()
+        deliveryCommands.keys.retainAll(nextOptimisticIds)
+        deliveryStaged.keys.retainAll(nextOptimisticIds)
+        deliveryHostRejected.retainAll(nextOptimisticIds)
+        applyDeliveryMessages()
         loading = false
         if (atBottom) scrollToBottom()
+    }
+
+    private fun applyDeliveryMessages() {
+        val next = deliveryState.messages
+        if (next == messages.toList()) return
+        messages.clear()
+        messages.addAll(next)
+        refreshChatRows()
     }
 
     private fun refreshChatRows() {
@@ -385,23 +537,60 @@ internal class BusChatPage : BasePager() {
 
     /** 把消息、提示、流式行、审批卡与产物卡重算成一组可落底的行 */
     private fun refreshFeed() {
-        val next = ArrayList<BusChatFeedItem>(chatRows.size + 4)
+        val next = ArrayList<BusChatFeedItem>(chatRows.size + 5)
         if (hasMore) next += BusChatFeedItem.Hint
-        chatRows.forEach { next += BusChatFeedItem.MessageRow(it) }
+        val historyNotice = busChatHistoryNotice(computerOnline, recordsStale)
+        if (historyNotice != BusChatHistoryNotice.NONE && taskId.isNotBlank()) {
+            next += BusChatFeedItem.HistoryNotice(historyNotice)
+        }
+        chatRows.forEach { row ->
+            val delivery = (row as? BusChatRow.Message)
+                ?.let { messageRow ->
+                    deliveryState.optimisticMessages.firstOrNull {
+                        it.message.id == messageRow.message.id
+                    }
+                }
+            next += BusChatFeedItem.MessageRow(row, delivery)
+        }
         if (isRunning()) next += BusChatFeedItem.Streaming
         val request = pendingRequest
         if (request != null && showApprovalCard()) next += BusChatFeedItem.Approval(request)
         artifacts.take(2).forEach { next += BusChatFeedItem.Artifact(it) }
         feedRows.diffUpdate(next)
+        // observableList 的增删在 vbind 里不一定能当标量跟踪，单独落一个布尔值
+        hasFeed = feedRows.isNotEmpty()
         if (atBottom) setTimeout(pagerId, 50) { scrollToBottomNow() }
     }
 
-    private fun fetchMessages(force: Boolean) {
-        if (taskId.isEmpty()) return
+    private fun fetchMessages(force: Boolean, newGeneration: Boolean = false) {
+        val source = chatSource ?: return
+        if (taskId.isEmpty() || computerAgentId.isBlank()) return
+        if (!source.isConnected()) {
+            computerOnline = false
+            return
+        }
         val now = currentTimeMillis()
         if (!force && now - lastFetchAt < 3_000) return
         lastFetchAt = now
-        chatSource?.fetchMessages(computerAgentId, taskId)
+        source.fetchMessages(computerAgentId, taskId, newGeneration)
+    }
+
+    private fun retryHistory() {
+        val source = chatSource ?: return
+        if (taskId.isEmpty() || computerAgentId.isBlank()) return
+        if (!source.isConnected()) {
+            computerOnline = false
+            recordsStale = false
+            loading = false
+            refreshFeed()
+            return
+        }
+        recordsStale = false
+        loading = messages.isEmpty()
+        // 不重新 bind：当前缓存就是 baseline，重试只新开 15 秒等待
+        fetchMessages(force = true, newGeneration = true)
+        refreshFeed()
+        setTimeout(pagerId, 100) { applyHistory() }
     }
 
     private fun pollMessages() {
@@ -415,14 +604,21 @@ internal class BusChatPage : BasePager() {
 
     private fun pollTask() {
         if (!alive) return
+        syncComputerOnline()
         if (taskId.isNotEmpty()) {
             val info = chatSource?.taskInfo(taskId)
             if (info != null) {
                 if (info.title.isNotBlank()) title = info.title
                 if (info.agentName.isNotBlank()) agentName = info.agentName
                 if (info.projectName.isNotBlank()) projectName = info.projectName
-                if (stagedModelId.isBlank() && info.model.isNotBlank()) modelId = info.model
-                if (stagedEffort.isBlank() && info.effort.isNotBlank()) effort = info.effort
+                if (info.model.isNotBlank()) {
+                    taskModelId = info.model
+                    if (stagedModelId.isBlank()) modelId = info.model
+                }
+                if (info.effort.isNotBlank()) {
+                    taskEffort = info.effort
+                    if (stagedEffort.isBlank()) effort = info.effort
+                }
                 controllable = info.controllable
                 canDeleteTasks = info.canDeleteTasks
                 canAutoApprove = info.canAutoApprove
@@ -430,32 +626,105 @@ internal class BusChatPage : BasePager() {
                     autoApprove = info.autoApprove
                 }
                 lastMessage = info.lastMessage
+                runningRound = busChatRunningRound(status, info.status, runningRound)
                 status = info.status
                 statusLabel = info.statusLabel.ifBlank { taskStatusLabel(info.status) }
                 // 失败原因由电脑端写进 lastMessage；直接顶到输入条上方的错误行，
-                // 避免聊天区只有用户消息、看起来像“没有任何返回”。
+                // 避免聊天区只有用户消息、看起来像“没有任何返回”
                 if (info.status == "failed" && info.lastMessage.isNotBlank()) {
                     error = info.lastMessage
                 } else if (lastStatus == "failed" && info.status != "failed" && error.isNotBlank()) {
                     error = ""
                 }
-                val nextRequest = info.request
-                if (nextRequest?.requestId != pendingRequest?.requestId) {
-                    pendingRequest = nextRequest
-                    requestError = ""
-                    answeredRequestId = ""
-                    answerSelection = emptyMap()
-                    if (atBottom) scrollToBottom()
-                }
+                reconcileApproval(info.request, info.authoritative)
                 if (lastStatus == "running" && info.status != "running") {
                     fetchMessages(force = true)
                     setTimeout(pagerId, 800) { applyHistory() }
                 }
                 lastStatus = info.status
                 refreshFeed()
+            } else if (chatSource?.taskMissingFromLiveSnapshot(taskId) == true) {
+                // 任务整体消失时也要收敛审批，不能只处理 pendingRequest 字段消失
+                reconcileApproval(null, true)
             }
         }
+        syncModels()
         setTimeout(pagerId, 2_000) { pollTask() }
+    }
+
+    /** 重新连接后原生记录缓存会清空，同任务 revision 可能从 1 重新开始 */
+    private fun syncComputerOnline() {
+        applyComputerOnline(chatSource?.isConnected() == true)
+    }
+
+    private fun applyComputerOnline(next: Boolean) {
+        if (computerOnline == next) return
+        val reconnected = !computerOnline && next
+        computerOnline = next
+        if (!next) {
+            recordsStale = false
+            loading = false
+            invalidateHistory()
+            refreshFeed()
+        } else if (reconnected && taskId.isNotBlank() && computerAgentId.isNotBlank()) {
+            invalidateHistory()
+            observeHistory()
+            fetchMessages(force = true, newGeneration = true)
+        }
+    }
+
+    private fun ensureComputerOnline(): Boolean {
+        val connected = chatSource?.isConnected() == true
+        applyComputerOnline(connected)
+        if (!connected) error = "电脑离线"
+        return connected
+    }
+
+    /** 实时快照推进生命周期；缓存快照只还原内容，不能据缺失认定电脑先处理 */
+    private fun reconcileApproval(next: BusChatPendingRequest?, authoritative: Boolean) {
+        if (next != null) {
+            val item = busChatApprovalItem(taskId, next)
+            val contentKey = busApprovalContentKey(item)
+            val current = approvalState
+            val requestChanged = current.requestId != next.requestId
+            val contentChanged = current.key != contentKey
+            val observed = busApprovalObserveContent(current, next.requestId, contentKey, authoritative)
+            if (requestChanged && busChatApprovalCardVisible(pendingRequest?.requestId, current)) {
+                showToast("已在电脑上处理")
+            }
+            pendingRequest = next
+            if (requestChanged) {
+                requestBusyId = busApprovalBusyAfterRequestChange(requestBusyId, next.requestId)
+            }
+            approvalState = observed
+            busApprovalNotice(current, observed)?.let(::showToast)
+            if (requestChanged || (contentChanged && observed.phase == BusApprovalPhase.Pending)) {
+                approvalDecision = null
+                approvalExpanded = false
+                // 同 requestId 的内容变化不解锁，旧回执到达前仍只允许一条在途
+                requestError = ""
+                answerSelection = busApprovalSeedSelection(item.key, item.questions, emptyMap())
+            } else {
+                if (observed.phase in setOf(BusApprovalPhase.DesktopHandled, BusApprovalPhase.Invalid)) {
+                    approvalDecision = null
+                    approvalExpanded = false
+                    requestError = ""
+                    answerSelection = emptyMap()
+                }
+                answerSelection = busApprovalSeedSelection(item.key, item.questions, answerSelection)
+            }
+            if (atBottom) scrollToBottom()
+        } else if (authoritative && pendingRequest != null) {
+            val current = approvalState
+            val observed = busApprovalObserveRequest(current, null, true)
+            approvalState = observed
+            busApprovalNotice(current, observed)?.let(::showToast)
+            if (observed.phase in setOf(BusApprovalPhase.DesktopHandled, BusApprovalPhase.Invalid)) {
+                answerSelection = emptyMap()
+                approvalExpanded = false
+            }
+        }
+        refreshFeed()
     }
 
     private fun stagedModel(): String = stagedModelId.ifBlank { modelId }
@@ -463,6 +732,24 @@ internal class BusChatPage : BasePager() {
     private fun stagedEffortValue(): String = stagedEffort.ifBlank { effort }
 
     private fun stagedAutoApproveValue(): Boolean = stagedAutoApprove ?: autoApprove
+
+    private fun stagedSelection(): BusChatStagedSelection = BusChatStagedSelection(
+        modelId = stagedModel(),
+        effort = stagedEffortValue(),
+        autoApprove = stagedAutoApproveValue(),
+    )
+
+    private fun clearStagedIfUnchanged(submitted: BusChatStagedSelection) {
+        if (busChatCanClearStaged(submitted, stagedSelection())) clearStaged()
+    }
+
+    private fun rollbackRejectedModelIfUnchanged(submitted: BusChatStagedSelection) {
+        if (!busChatCanClearRejectedModel(submitted, stagedSelection())) return
+        stagedModelId = ""
+        stagedEffort = ""
+        modelId = taskModelId
+        effort = taskEffort
+    }
 
     private fun modelLabel(): String {
         val id = stagedModel()
@@ -493,21 +780,34 @@ internal class BusChatPage : BasePager() {
 
     private fun isReadOnly(): Boolean = taskId.isNotEmpty() && !controllable
 
-    /** FR-9.1：目前只对已知能收图的 acp / dsh 显示图片入口 */
+    private fun composerAccess(): BusChatComposerAccess =
+        busChatComposerAccess(controllable = controllable, computerOnline = computerOnline)
+
+    /** FR-9.1：已知能收附件的 acp / dsh 才显示附件入口 */
     private fun attachmentSupported(): Boolean = sourceKind == "acp" || sourceKind == "dsh"
+
+    private fun directReplyPending(): Boolean {
+        val request = pendingRequest ?: return false
+        if (approvalState.phase in setOf(
+                BusApprovalPhase.Answered,
+                BusApprovalPhase.DesktopHandled,
+                BusApprovalPhase.Invalid,
+            )
+        ) return false
+        return busApprovalRequiresDirectReply(busChatApprovalItem(taskId, request))
+    }
 
     private fun isRunning(): Boolean = status == "running"
 
     private fun canDelete(): Boolean =
         taskId.isNotEmpty() && busCanDeleteTask(status, canDeleteTasks)
 
-    private fun showApprovalCard(): Boolean {
-        val request = pendingRequest ?: return false
-        return request.requestId.isNotBlank() && request.requestId != answeredRequestId
-    }
+    private fun showApprovalCard(): Boolean =
+        busChatApprovalCardVisible(pendingRequest?.requestId, approvalState)
 
     private fun scrollToBottom() {
         atBottom = true
+        pinToBottom = true
         // 审批卡/流式行/产物是异步挂上的，内容高度会晚一拍；多排几次落底
         setTimeout(pagerId, 60) { scrollToBottomNow() }
         setTimeout(pagerId, 260) { scrollToBottomNow() }
@@ -520,9 +820,46 @@ internal class BusChatPage : BasePager() {
         if (last >= 0) list.scrollToPosition(last, 0f, false)
     }
 
-    private fun onListScroll(offsetY: Float, contentHeight: Float, viewHeight: Float) {
-        listScrolled = offsetY > 1f
+    /**
+     * 懒加载列表一次性跳不到最底：最后几行是滚动过程中才创建的，
+     * 高度要等下几帧才补全。连续追几次，直到布局稳定或 token 失效
+     */
+    private fun settleToBottom(token: Int, attempt: Int = 0) {
+        if (!alive || token != bottomScrollToken) return
+        val list = chatListRef?.view ?: return
+        val last = feedRows.lastIndex
+        if (last < 0) return
+        list.scrollToPosition(last, 0f, false)
+        // 懒列表的最后几行可能还没真正创建，按已知内容高度直接设偏移更可靠
+        if (lastContentHeight > 0f) {
+            list.setContentOffset(0f, (lastContentHeight - list.frame.height).coerceAtLeast(0f), false)
+        }
+        if (attempt < 7) {
+            setTimeout(pagerId, 100) { settleToBottom(token, attempt + 1) }
+        }
+    }
+
+    private fun onListScroll(offsetY: Float, contentHeight: Float, viewHeight: Float, dragging: Boolean) {
+        val previous = lastListOffsetY
+        lastListOffsetY = offsetY
+        lastContentHeight = contentHeight
         atBottom = offsetY + viewHeight >= contentHeight - busChatPx(24f)
+        // 手指或嵌套滚动上翻都取消贴底；可视区被键盘/输入框挤矮时 offset 不变，不算离开
+        if (offsetY < previous - 1f) {
+            pinToBottom = false
+            bottomScrollToken++
+        }
+        if (atBottom) {
+            pinToBottom = true
+            autoPinTries = 0
+        }
+        // 懒列表在键盘/输入框长高后会重排内容高度：只要用户还在底部意图里，
+        // 就跟着新高度再贴一次，最多追 20 次，避免异常状态下无限循环
+        if (pinToBottom && !atBottom && !dragging && autoPinTries < 20 && contentHeight > viewHeight + 1f) {
+            autoPinTries++
+            val token = ++bottomScrollToken
+            setTimeout(pagerId, 80) { settleToBottom(token) }
+        }
     }
 
     private fun showToast(text: String) {
@@ -565,6 +902,10 @@ internal class BusChatPage : BasePager() {
     // ---------- FR-9.1 图片附件 ----------
 
     private fun pickImages(source: String) {
+        if (directReplyPending()) {
+            showToast("请直接回复，不能发送图片")
+            return
+        }
         val bridge = bridgeModule ?: return
         if (pendingImages.size >= BUS_UPLOAD_MAX_IMAGES) {
             showToast("一次最多 $BUS_UPLOAD_MAX_IMAGES 张图片")
@@ -577,6 +918,10 @@ internal class BusChatPage : BasePager() {
     }
 
     private fun handlePickedImages(raw: String) {
+        if (directReplyPending()) {
+            showToast("请直接回复，不能发送图片")
+            return
+        }
         val root = runCatching { JSONObject(raw) }.getOrNull() ?: return
         if (root.optBoolean("cancelled")) return
         if (!root.optBoolean("ok")) {
@@ -718,10 +1063,28 @@ internal class BusChatPage : BasePager() {
         pendingImages.clear()
     }
 
+    private fun beginSending(deliveryId: String = ""): BusChatSendOperation {
+        val operation = busChatSendBegin(sendOperation, deliveryId)
+        sendOperation = operation
+        sending = true
+        return operation
+    }
+
+    private fun finishSending(operation: BusChatSendOperation) {
+        val next = busChatSendFinish(sendOperation, operation)
+        if (next == sendOperation) return
+        sendOperation = next
+        sending = next != null
+    }
+
     private fun send() {
-        if (sending || isReadOnly()) return
+        if (sending || isReadOnly() || !ensureComputerOnline()) return
         val text = draft.trim()
         val images = pendingImages.toList()
+        if (directReplyPending() && images.any { it.contentType.startsWith("image/") }) {
+            showToast("请直接回复，不能发送图片")
+            return
+        }
         if (images.any { it.status == BusChatImageStatus.Uploading }) {
             showToast("附件还在上传")
             return
@@ -739,9 +1102,14 @@ internal class BusChatPage : BasePager() {
             return
         }
         error = ""
-        sending = true
+        val submitted = stagedSelection()
+        val operation = beginSending()
         sheet = BusChatSheetKind.NONE
-        if (taskId.isEmpty()) startTask(text, attachments) else followUp(text, attachments)
+        if (taskId.isEmpty()) {
+            startTask(text, attachments, operation, submitted)
+        } else {
+            followUp(text, attachments, operation, submitted)
+        }
     }
 
     private fun chatConsentKey(): String = "bus_chat_consent_${computerAgentId}_${agentKey}"
@@ -753,7 +1121,17 @@ internal class BusChatPage : BasePager() {
         store?.saveSetting(chatConsentKey(), "true")
     }
 
-    private fun startTask(prompt: String, attachments: List<BusUploadAttachment>) {
+    private fun startTask(
+        prompt: String,
+        attachments: List<BusUploadAttachment>,
+        operation: BusChatSendOperation,
+        submitted: BusChatStagedSelection,
+    ) {
+        val source = chatSource ?: run {
+            finishSending(operation)
+            error = "创建失败"
+            return
+        }
         val request = BusChatStartRequest(
             agentId = computerAgentId,
             source = sourceKind,
@@ -761,15 +1139,16 @@ internal class BusChatPage : BasePager() {
             projectPath = projectPath,
             newProject = newProjectName.takeIf { it.isNotBlank() },
             prompt = prompt,
-            model = stagedModel(),
-            effort = stagedEffortValue(),
-            autoApprove = stagedAutoApproveValue().takeIf {
+            model = submitted.modelId,
+            effort = submitted.effort,
+            autoApprove = submitted.autoApprove.takeIf {
                 canAutoApprove && projectPath.isNotBlank()
             },
             attachments = attachments,
         )
-        chatSource?.startTask(request) { id, message ->
-            sending = false
+        source.startTask(request) { id, message ->
+            if (!alive || sendOperation != operation) return@startTask
+            finishSending(operation)
             if (id == null) {
                 error = message ?: "创建失败"
                 return@startTask
@@ -778,43 +1157,104 @@ internal class BusChatPage : BasePager() {
             title = prompt.take(40).ifBlank {
                 if (attachments.all { it.contentType.startsWith("image/") }) "图片" else "附件"
             }
+            runningRound = busChatRunningRound(status, "running", runningRound)
             status = "running"
             statusLabel = "运行中"
+            taskModelId = submitted.modelId
+            taskEffort = submitted.effort
             controllable = true
             clearDraft()
             clearPendingImages()
             newProjectName = ""
-            clearStaged()
+            clearStagedIfUnchanged(submitted)
             loading = true
+            recordsStale = false
             atBottom = true
-            fetchMessages(force = true)
+            observeHistory()
+            applyHistory()
+            fetchMessages(force = true, newGeneration = true)
             setTimeout(pagerId, 800) { applyHistory() }
         }
     }
 
-    private fun followUp(prompt: String, attachments: List<BusUploadAttachment>) {
-        chatSource?.followUp(
+    private fun followUp(
+        prompt: String,
+        attachments: List<BusUploadAttachment>,
+        operation: BusChatSendOperation,
+        submitted: BusChatStagedSelection,
+    ) {
+        val source = chatSource ?: run {
+            finishSending(operation)
+            error = "发送失败"
+            return
+        }
+        val command = source.prepareFollowUp(
             agentId = computerAgentId,
             taskId = taskId,
             prompt = prompt,
-            model = stagedModel(),
-            effort = stagedEffortValue(),
-            autoApprove = stagedAutoApproveValue().takeIf {
+            model = submitted.modelId,
+            effort = submitted.effort,
+            autoApprove = submitted.autoApprove.takeIf {
                 canAutoApprove && projectPath.isNotBlank()
             },
             attachments = attachments,
-        ) { ok, message ->
-            sending = false
-            if (!ok) {
-                error = message.ifBlank { "发送失败" }
-                return@followUp
+        )
+        val localId = "local-${++deliverySeq}"
+        val message = DshMessage(
+            id = localId,
+            role = DshMessageRole.USER,
+            content = prompt,
+            attachments = attachments.map {
+                DshMessageAttachment(it.artifactId, it.contentType, it.size, it.width, it.height)
+            },
+        )
+        deliveryCommands[localId] = command
+        deliveryStaged[localId] = submitted
+        deliveryState = busChatDeliverySend(deliveryState, message, command.id)
+        applyDeliveryMessages()
+        clearDraft()
+        clearPendingImages()
+        atBottom = true
+        scrollToBottom()
+        sendPreparedFollowUp(command, localId, operation, submitted)
+    }
+
+    private fun sendPreparedFollowUp(
+        command: BusCommand,
+        localId: String,
+        operation: BusChatSendOperation,
+        submitted: BusChatStagedSelection,
+    ) {
+        val source = chatSource ?: run {
+            finishSending(operation)
+            error = "发送失败"
+            return
+        }
+        error = ""
+        source.sendFollowUp(command) { outcome ->
+            if (!alive) return@sendFollowUp
+            val currentOperation = sendOperation == operation
+            if (currentOperation) finishSending(operation)
+            if (localId in confirmedDeliveries) {
+                confirmedDeliveries.remove(localId)
+                return@sendFollowUp
             }
-            clearDraft()
-            clearPendingImages()
+            deliveryState = busChatDeliveryFinish(deliveryState, localId, outcome.ok)
+            if (outcome.hostRejected) deliveryHostRejected += localId else deliveryHostRejected.remove(localId)
+            refreshFeed()
+            if (!currentOperation) return@sendFollowUp
+            if (!outcome.ok) {
+                error = outcome.message.ifBlank { "发送失败" }
+                if (outcome.hostRejected) rollbackRejectedModelIfUnchanged(submitted)
+                return@sendFollowUp
+            }
             newProjectName = ""
-            clearStaged()
+            clearStagedIfUnchanged(submitted)
+            runningRound = busChatRunningRound(status, "running", runningRound)
             status = "running"
             statusLabel = "运行中"
+            taskModelId = submitted.modelId
+            taskEffort = submitted.effort
             atBottom = true
             setTimeout(pagerId, 600) {
                 fetchMessages(force = true)
@@ -826,6 +1266,60 @@ internal class BusChatPage : BasePager() {
                 applyHistory()
             }
         }
+    }
+
+    private fun retryDelivery(localId: String) {
+        if (sending || isReadOnly() || !ensureComputerOnline()) return
+        val delivery = deliveryState.optimisticMessages.firstOrNull { it.message.id == localId }
+        if (delivery?.status != BusChatDeliveryStatus.Failed) return
+        val source = chatSource ?: run {
+            error = "发送失败"
+            return
+        }
+        var command = deliveryCommands[localId] ?: run {
+            error = "找不到原发送命令，请删除后重发"
+            return
+        }
+        var submitted = deliveryStaged[localId] ?: run {
+            error = "找不到原发送选择，请删除后重发"
+            return
+        }
+        if (busChatFollowUpRetry(localId in deliveryHostRejected) == BusChatFollowUpRetry.Replace) {
+            // 明确拒绝说明旧 id 已有结果；保留正文和附件，用当前暂存选择生成新身份
+            submitted = stagedSelection()
+            command = source.prepareFollowUp(
+                agentId = computerAgentId,
+                taskId = taskId,
+                prompt = delivery.message.content,
+                model = submitted.modelId,
+                effort = submitted.effort,
+                autoApprove = submitted.autoApprove.takeIf {
+                    canAutoApprove && projectPath.isNotBlank()
+                },
+                attachments = delivery.message.attachments.map {
+                    BusUploadAttachment(it.artifactId, it.contentType, it.size, it.width, it.height)
+                },
+            )
+            deliveryCommands[localId] = command
+            deliveryStaged[localId] = submitted
+            deliveryState = busChatDeliveryReplaceCommand(deliveryState, localId, command.id)
+            deliveryHostRejected.remove(localId)
+        }
+        deliveryState = busChatDeliveryRetry(deliveryState, localId)
+        refreshFeed()
+        sendPreparedFollowUp(command, localId, beginSending(localId), submitted)
+    }
+
+    private fun removeDelivery(localId: String) {
+        val delivery = deliveryState.optimisticMessages.firstOrNull { it.message.id == localId }
+        if (delivery?.status != BusChatDeliveryStatus.Failed) return
+        deliveryState = busChatDeliveryRemove(deliveryState, localId)
+        deliveryCommands.remove(localId)
+        deliveryStaged.remove(localId)
+        deliveryHostRejected.remove(localId)
+        confirmedDeliveries.remove(localId)
+        applyDeliveryMessages()
+        refreshFeed()
     }
 
     private fun clearDraft() {
@@ -840,8 +1334,12 @@ internal class BusChatPage : BasePager() {
     }
 
     private fun stop() {
-        if (taskId.isEmpty() || !controllable) return
-        chatSource?.interrupt(computerAgentId, taskId) { ok, message ->
+        if (taskId.isEmpty() || !controllable || sending || !ensureComputerOnline()) return
+        val source = chatSource ?: return
+        val operation = beginSending()
+        source.interrupt(computerAgentId, taskId, runningRound) { ok, message ->
+            if (!alive || sendOperation != operation) return@interrupt
+            finishSending(operation)
             if (!ok) error = message.ifBlank { "停止失败" }
         }
     }
@@ -868,41 +1366,108 @@ internal class BusChatPage : BasePager() {
     }
 
     private fun hideFromList() {
-        BusChatLocalHidden.hide(taskId)
-        showRemoveConfirm = false
-        showToast("已从列表移除")
-        setTimeout(pagerId, 260) { close() }
+        val updatedAt = chatSource?.taskInfo(taskId)?.updatedAt?.ifBlank { taskUpdatedAt }
+            ?: taskUpdatedAt
+        if (hostId.isBlank() || agentKey.isBlank() || taskId.isBlank() || updatedAt.isBlank()) {
+            showToast("暂时无法移除，请稍后重试")
+            return
+        }
+        val baseline = runCatching {
+            localHidden?.hide(hostId, agentKey, taskId, updatedAt)
+        }.getOrNull()
+        if (baseline == null) {
+            showToast("暂时无法移除，请稍后重试")
+            return
+        }
+        BusChatRemoveUndo.offer(
+            BusChatRemoveUndoAction(
+                hostId = hostId,
+                agentId = agentKey,
+                taskId = taskId,
+                updatedAt = updatedAt,
+            ),
+        )
+        showMenu = false
+        setTimeout(pagerId, 160) { close() }
     }
 
     private fun toggleAnswer(questionId: String, label: String) {
-        val question = pendingRequest?.questions?.firstOrNull { it.id == questionId } ?: return
-        val current = answerSelection[questionId].orEmpty()
-        val next = if (question.multiSelect) {
-            if (label in current) current - label else current + label
-        } else {
-            listOf(label)
-        }
-        answerSelection = answerSelection + (questionId to next)
+        val request = pendingRequest ?: return
+        val item = busChatApprovalItem(taskId, request)
+        val question = item.questions.firstOrNull { it.id == questionId } ?: return
+        val key = busApprovalSelectionKey(item.key, questionId)
+        val next = busApprovalToggleOption(question, answerSelection[key].orEmpty(), label)
+        answerSelection = answerSelection + (key to next)
     }
 
-    private fun answerRequest(allow: Boolean) {
+    private fun toggleApprovalDetail() {
+        approvalExpanded = !approvalExpanded
+    }
+
+    private fun focusCustomReply() {
+        if (!busApprovalCanAnswer(approvalState.phase)) return
+        sheet = BusChatSheetKind.NONE
+        inputView?.setText(draft)
+        setTimeout(pagerId, 80) {
+            if (alive) inputView?.focus()
+        }
+    }
+
+    private fun answerRequest(allow: Boolean, answers: Map<String, List<String>>) {
         val request = pendingRequest ?: return
-        if (requestBusy) return
-        requestBusy = true
+        if (requestBusyId.isNotEmpty()) return
+        val item = busChatApprovalItem(taskId, request)
+        val requestKey = busApprovalContentKey(item)
+        val current = approvalState
+        if (current.key != requestKey || !busApprovalCanAnswer(current.phase)) return
+        val quickQuestion = item.questions.singleOrNull().takeIf { busApprovalQuickSend(item) }
+        val canSend = when {
+            !allow -> true
+            busApprovalRequiresDirectReply(item) -> false
+            quickQuestion != null -> {
+                val selected = answers[quickQuestion.id]?.singleOrNull()
+                selected != null && selected in quickQuestion.options.map { it.first }
+            }
+            item.questions.all { it.options.isEmpty() } -> true
+            else -> busApprovalHasSelection(item, answerSelection)
+        }
+        if (!canSend) return
+        val submitting = busApprovalBeginAnswer(current)
+        if (submitting == current) return
+        approvalState = submitting
+        requestBusyId = request.requestId
         requestError = ""
+        val attempt = submitting.attempt
+        val sentAnswers = when {
+            !allow -> emptyMap()
+            quickQuestion != null -> answers
+            else -> busApprovalAnswers(item, answerSelection)
+        }
         chatSource?.approve(
             agentId = computerAgentId,
             taskId = taskId,
             requestId = request.requestId,
             allow = allow,
-            answers = if (allow) answerSelection else emptyMap(),
+            answers = sentAnswers,
         ) { ok, message ->
-            requestBusy = false
+            if (!alive) return@approve
+            requestBusyId = busApprovalBusyAfterResult(requestBusyId, request.requestId)
+            val latest = approvalState
+            if (latest.key != requestKey || latest.attempt != attempt) return@approve
+            val finished = busApprovalFinishAnswer(latest, requestKey, attempt, ok)
+            approvalState = finished
+            busApprovalNotice(latest, finished)?.let(::showToast)
             if (!ok) {
-                requestError = message.ifBlank { "发送失败" }
+                requestError = if (finished.phase == BusApprovalPhase.Invalid) {
+                    ""
+                } else {
+                    message.ifBlank { "发送失败" }
+                }
+                refreshFeed()
                 return@approve
             }
-            answeredRequestId = request.requestId
+            approvalDecision = allow
+            answerSelection = emptyMap()
             refreshFeed()
             setTimeout(pagerId, 800) {
                 fetchMessages(force = true)
@@ -1138,13 +1703,7 @@ internal class BusChatPage : BasePager() {
     private fun selectModel(id: String) {
         val model = models.firstOrNull { it.id == id } ?: return
         stagedModelId = model.id
-        val current = stagedEffortValue()
-        stagedEffort = when {
-            model.efforts.isEmpty() -> ""
-            model.efforts.any { it == current } -> current
-            model.defaultEffort.isNotBlank() -> model.defaultEffort
-            else -> model.efforts.first()
-        }
+        stagedEffort = busChatModelEffortSelection(model, stagedEffortValue())
         sheet = BusChatSheetKind.NONE
         showToast("下一条消息使用 ${modelLabel()}")
         restoreComposerFocus()
@@ -1200,6 +1759,24 @@ internal class BusChatPage : BasePager() {
         showToast("将新建项目 $newProjectName")
     }
 
+    private fun syncModels() {
+        val source = chatSource ?: return
+        val selectedId = stagedModel()
+        val selectedEffort = stagedEffortValue()
+        val refresh = busChatModelRefresh(models.toList(), source.models(agentKey), selectedId, selectedEffort)
+        if (refresh.models != models.toList()) {
+            models.clear()
+            models.addAll(refresh.models)
+        }
+        modelSelectionAvailable = refresh.available
+        if (refresh.selection.id != selectedId || refresh.selection.effort != selectedEffort) {
+            stagedModelId = ""
+            stagedEffort = ""
+            modelId = refresh.selection.id
+            effort = refresh.selection.effort
+        }
+    }
+
     private fun selectAgent(key: String) {
         val option = agents.firstOrNull { it.key == key } ?: return
         agentKey = option.key
@@ -1211,14 +1788,25 @@ internal class BusChatPage : BasePager() {
             stagedAutoApprove = null
             autoApprove = false
         }
+        val refresh = busChatModelRefresh(
+            known = emptyList(),
+            incoming = chatSource?.models(option.key),
+            selectedId = "",
+            selectedEffort = "",
+        )
         models.clear()
-        models.addAll(option.models)
-        val first = option.models.firstOrNull()
+        models.addAll(refresh.models)
+        modelSelectionAvailable = refresh.available
+        val first = refresh.models.firstOrNull()
         stagedModelId = ""
         stagedEffort = ""
         modelId = first?.id.orEmpty()
         effort = first?.defaultEffort.orEmpty().ifBlank {
             first?.efforts?.firstOrNull().orEmpty()
+        }
+        if (taskId.isEmpty()) {
+            taskModelId = ""
+            taskEffort = ""
         }
         agentPicked = true
         sheet = BusChatSheetKind.NONE
@@ -1361,7 +1949,7 @@ internal class BusChatPage : BasePager() {
                             }
                             // 点正文空白处收起键盘；点在卡片/按钮上时由子控件消费，
                             // 不会误收。原生 dispatchTouchEvent 只保护输入条那一条，
-                            // 正文这一段靠这个显式事件兜底。
+                            // 正文这一段靠这个显式事件兜底
                             event {
                                 click { this@BusChatPage.inputView?.blur() }
                             }
@@ -1385,6 +1973,7 @@ internal class BusChatPage : BasePager() {
                                 this@BusChatPage.taskId.isNotEmpty() &&
                                     this@BusChatPage.chatRows.isEmpty() &&
                                     !this@BusChatPage.loading &&
+                                    !this@BusChatPage.recordsStale &&
                                     this@BusChatPage.pendingRequest == null &&
                                     this@BusChatPage.artifacts.isEmpty()
                             }) {
@@ -1413,6 +2002,7 @@ internal class BusChatPage : BasePager() {
                             }
                             vif({
                                 this@BusChatPage.chatRows.isNotEmpty() ||
+                                    this@BusChatPage.recordsStale ||
                                     this@BusChatPage.pendingRequest != null ||
                                     this@BusChatPage.artifacts.isNotEmpty()
                             }) {
@@ -1425,7 +2015,7 @@ internal class BusChatPage : BasePager() {
                                         paddingLeft(BusChatTokens.pageSide)
                                         paddingRight(BusChatTokens.pageSide)
                                         // 底部留出和渐隐等高的空间，最后一行可以滚到渐隐上方
-                                        paddingBottom(busChatPx(44f))
+                                        paddingBottom(BusChatTokens.bottomFade)
                                         firstContentLoadMaxIndex(30)
                                         preloadViewDistance(pageHeight)
                                     }
@@ -1435,6 +2025,7 @@ internal class BusChatPage : BasePager() {
                                                 offsetY = params.offsetY,
                                                 contentHeight = params.contentHeight,
                                                 viewHeight = params.viewHeight,
+                                                dragging = params.isDragging,
                                             )
                                         }
                                     }
@@ -1457,6 +2048,12 @@ internal class BusChatPage : BasePager() {
                                                 is BusChatFeedItem.Hint -> BusChatHint(
                                                     palette,
                                                     "更早的记录在电脑上",
+                                                )
+
+                                                is BusChatFeedItem.HistoryNotice -> BusChatHistoryStale(
+                                                    palette = palette,
+                                                    offline = item.notice == BusChatHistoryNotice.OFFLINE_CACHE,
+                                                    onRetry = { this@BusChatPage.retryHistory() },
                                                 )
 
                                                 is BusChatFeedItem.MessageRow -> BusChatMessageRow(
@@ -1489,6 +2086,13 @@ internal class BusChatPage : BasePager() {
                                                         val message = (item.row as? BusChatRow.Message)?.message
                                                         this@BusChatPage.openFileCard(message?.id.orEmpty(), file)
                                                     },
+                                                    delivery = item.delivery,
+                                                    onRetryDelivery = { localId ->
+                                                        this@BusChatPage.retryDelivery(localId)
+                                                    },
+                                                    onDeleteDelivery = { localId ->
+                                                        this@BusChatPage.removeDelivery(localId)
+                                                    },
                                                 )
 
                                                 is BusChatFeedItem.Streaming ->
@@ -1496,16 +2100,22 @@ internal class BusChatPage : BasePager() {
 
                                                 is BusChatFeedItem.Approval -> BusChatApprovalCard(
                                                     palette = palette,
+                                                    taskId = this@BusChatPage.taskId,
                                                     request = item.request,
-                                                    busy = { this@BusChatPage.requestBusy },
+                                                    phase = { this@BusChatPage.approvalState.phase },
+                                                    decision = { this@BusChatPage.approvalDecision },
+                                                    selection = { this@BusChatPage.answerSelection },
+                                                    expanded = { this@BusChatPage.approvalExpanded },
+                                                    busy = { this@BusChatPage.requestBusyId.isNotEmpty() },
                                                     error = { this@BusChatPage.requestError },
-                                                    questions = item.request.questions,
-                                                    selection = this@BusChatPage.answerSelection,
                                                     onToggleOption = { qid, label ->
                                                         this@BusChatPage.toggleAnswer(qid, label)
                                                     },
-                                                    onApprove = { this@BusChatPage.answerRequest(true) },
-                                                    onDeny = { this@BusChatPage.answerRequest(false) },
+                                                    onAnswer = { allow, answers ->
+                                                        this@BusChatPage.answerRequest(allow, answers)
+                                                    },
+                                                    onCustomReply = { this@BusChatPage.focusCustomReply() },
+                                                    onToggleDetail = { this@BusChatPage.toggleApprovalDetail() },
                                                 )
 
                                                 is BusChatFeedItem.Artifact -> BusChatArtifactCard(
@@ -1520,26 +2130,6 @@ internal class BusChatPage : BasePager() {
                                     }
                                 }
                             }
-                            BusChatGlassBackdrop(palette, { this@BusChatPage.listScrolled })
-                            BusChatHeader(
-                                palette = palette,
-                                title = { this@BusChatPage.title },
-                                hostName = {
-                                    this@BusChatPage.hostName.ifBlank { "电脑" }
-                                },
-                                projectName = {
-                                    this@BusChatPage.projectName.ifBlank {
-                                        this@BusChatPage.projectPath.substringAfterLast('/').ifBlank { "默认目录" }
-                                    }
-                                },
-                                agentName = { this@BusChatPage.agentName },
-                                avatarAsset = this@BusChatPage.avatarAsset(),
-                                avatarOnly = this@BusChatPage.avatarOnly(),
-                                dimmed = { this@BusChatPage.sheet != BusChatSheetKind.NONE },
-                                onBack = { this@BusChatPage.close() },
-                                onMenu = { this@BusChatPage.showMenu = true },
-                                onAgentTap = {},
-                            )
                             BusChatBottomFade(palette)
                             BusChatBackToBottom(
                                 palette = palette,
@@ -1572,15 +2162,17 @@ internal class BusChatPage : BasePager() {
                             draft = { this@BusChatPage.draft },
                             placeholder = {
                                 when {
+                                    this@BusChatPage.directReplyPending() -> "请直接回复…"
                                     this@BusChatPage.isRunning() -> BUS_CHAT_PLACEHOLDER_RUNNING
                                     this@BusChatPage.taskId.isEmpty() -> "描述你要做的事…"
                                     else -> BUS_CHAT_PLACEHOLDER_IDLE
                                 }
                             },
                             running = { this@BusChatPage.isRunning() },
-                            readOnly = { this@BusChatPage.isReadOnly() },
+                            access = { this@BusChatPage.composerAccess() },
                             sending = { this@BusChatPage.sending },
                             modelLabel = { this@BusChatPage.modelLabel() },
+                            showModel = { this@BusChatPage.modelSelectionAvailable },
                             workspaceLabel = {
                                 if (this@BusChatPage.workspacePicked) this@BusChatPage.workspaceLabel()
                                 else ""
@@ -1598,7 +2190,17 @@ internal class BusChatPage : BasePager() {
                                 )
                             },
                             autoApprove = { this@BusChatPage.stagedAutoApproveValue() },
-                            onDraftChange = { this@BusChatPage.draft = it },
+                            onDraftChange = {
+                                this@BusChatPage.draft = it
+                                // 输入框换行长高会把正文区顶矮；原来就在底部就继续贴底
+                                // 一次输入只保留最后一组落底，避免每个字符都排队滚一次
+                                if (this@BusChatPage.pinToBottom) {
+                                    val token = ++this@BusChatPage.bottomScrollToken
+                                    setTimeout(pagerId, 80) {
+                                        this@BusChatPage.settleToBottom(token)
+                                    }
+                                }
+                            },
                             onPlus = { this@BusChatPage.openAttach() },
                             onModel = { this@BusChatPage.openSheet(BusChatSheetKind.MODEL) },
                             onAutoApprove = {
@@ -1621,13 +2223,10 @@ internal class BusChatPage : BasePager() {
                             onKeyboardHeightChange = { reported ->
                                 this@BusChatPage.keyboardHeight =
                                     this@BusChatPage.fullKeyboardInset(reported)
-                                val token = ++this@BusChatPage.keyboardScrollToken
-                                if (this@BusChatPage.atBottom) {
+                                if (this@BusChatPage.pinToBottom) {
+                                    val token = ++this@BusChatPage.bottomScrollToken
                                     setTimeout(pagerId, 120) {
-                                        val page = this@BusChatPage
-                                        if (page.alive && token == page.keyboardScrollToken && page.atBottom) {
-                                            page.scrollToBottomNow()
-                                        }
+                                        this@BusChatPage.settleToBottom(token)
                                     }
                                 }
                             },
@@ -1638,7 +2237,33 @@ internal class BusChatPage : BasePager() {
                             onRetryPendingImage = { this@BusChatPage.retryPendingImage(it) },
                             inputRef = { this@BusChatPage.inputView = it },
                         )
-                    vif({ this@BusChatPage.showMenu }) {
+                }
+                // 顶栏和渐隐挂页面根节点，top 才从物理屏幕顶部计算
+                BusChatGlassBackdrop(
+                    palette = palette,
+                    top = inset + BusChatTokens.headerHeight,
+                )
+                BusChatHeader(
+                    palette = palette,
+                    topInset = inset,
+                    title = { this@BusChatPage.title },
+                    hostName = {
+                        this@BusChatPage.hostName.ifBlank { "电脑" }
+                    },
+                    projectName = {
+                        this@BusChatPage.projectName.ifBlank {
+                            this@BusChatPage.projectPath.substringAfterLast('/').ifBlank { "默认目录" }
+                        }
+                    },
+                    agentName = { this@BusChatPage.agentName },
+                    avatarAsset = this@BusChatPage.avatarAsset(),
+                    avatarOnly = this@BusChatPage.avatarOnly(),
+                    dimmed = { this@BusChatPage.sheet != BusChatSheetKind.NONE },
+                    onBack = { this@BusChatPage.close() },
+                    onMenu = { this@BusChatPage.showMenu = true },
+                    onAgentTap = {},
+                )
+                vif({ this@BusChatPage.showMenu }) {
                         BusChatMenuLayer(
                             palette = palette,
                             top = inset + busChatPx(56f),
@@ -1652,7 +2277,7 @@ internal class BusChatPage : BasePager() {
                             },
                             onRemove = {
                                 this@BusChatPage.showMenu = false
-                                this@BusChatPage.showRemoveConfirm = true
+                                this@BusChatPage.hideFromList()
                             },
                             onDelete = {
                                 this@BusChatPage.showMenu = false
@@ -1661,7 +2286,6 @@ internal class BusChatPage : BasePager() {
                             onDismiss = { this@BusChatPage.showMenu = false },
                         )
                     }
-                }
                 vbind({
                     BusChatSheetBinding(
                         sheet = this@BusChatPage.sheet,
@@ -1673,6 +2297,8 @@ internal class BusChatPage : BasePager() {
                         skillContentBody = this@BusChatPage.skillContentBody,
                         skillContentLoading = this@BusChatPage.skillContentLoading,
                         skillContentError = this@BusChatPage.skillContentError,
+                        attachmentsSupported = this@BusChatPage.attachmentSupported(),
+                        directReply = this@BusChatPage.directReplyPending(),
                     )
                 }) {
                     BusChatSheetHost(
@@ -1688,8 +2314,8 @@ internal class BusChatPage : BasePager() {
                         skillContentLoading = this@BusChatPage.skillContentLoading,
                         skillContentError = this@BusChatPage.skillContentError,
                         models = this@BusChatPage.models.toList(),
-                        modelId = this@BusChatPage.modelId,
-                        effort = this@BusChatPage.effort,
+                        modelId = this@BusChatPage.stagedModel(),
+                        effort = this@BusChatPage.stagedEffortValue(),
                         steps = busChatSteps(this@BusChatPage.stepTools.toList()),
                         stepsTitle = this@BusChatPage.stepTitle,
                         stepIndex = this@BusChatPage.stepIndex,
@@ -1698,7 +2324,9 @@ internal class BusChatPage : BasePager() {
                         agents = this@BusChatPage.agents.toList(),
                         agentKey = this@BusChatPage.agentKey,
                         onClose = { this@BusChatPage.sheet = BusChatSheetKind.NONE },
-                        showImagePicker = this@BusChatPage.attachmentSupported(),
+                        showImagePicker = this@BusChatPage.attachmentSupported() &&
+                            !this@BusChatPage.directReplyPending(),
+                        showFilePicker = this@BusChatPage.attachmentSupported(),
                         onPickCamera = {
                             this@BusChatPage.sheet = BusChatSheetKind.NONE
                             this@BusChatPage.pickImages("camera")
@@ -1800,22 +2428,6 @@ internal class BusChatPage : BasePager() {
                     colors = { this@BusChatPage.themeColors },
                 )
                 DshSessionConfirmDialog(
-                    visible = { this@BusChatPage.showRemoveConfirm },
-                    title = "从列表移除",
-                    message = "只从本机列表移除，不会删除电脑上的会话",
-                    busyLabel = "",
-                    confirmLabel = "移除",
-                    confirmColor = { this@BusChatPage.themeColors.labelPrimary },
-                    busy = { false },
-                    error = { "" },
-                    onCancel = { this@BusChatPage.showRemoveConfirm = false },
-                    onConfirm = { this@BusChatPage.hideFromList() },
-                    pageViewWidth = pageWidth,
-                    verticalOffset = this@BusChatPage.pagerData.statusBarHeight +
-                        this@BusChatPage.pagerData.safeAreaInsets.bottom,
-                    colors = { this@BusChatPage.themeColors },
-                )
-                DshSessionConfirmDialog(
                     visible = { this@BusChatPage.showDeleteConfirm },
                     title = BUS_DELETE_TASK_CONFIRM_TITLE,
                     message = BUS_DELETE_TASK_CONFIRM_MESSAGE,
@@ -1853,7 +2465,7 @@ internal class BusChatPage : BasePager() {
                     this@BusChatPage.syncSystemBarsDim()
                     View { attr { size(0f, 0f) } }
                 }
-            }
+                }
         }
     }
 }
@@ -1874,4 +2486,6 @@ private data class BusChatSheetBinding(
     val skillContentBody: String,
     val skillContentLoading: Boolean,
     val skillContentError: String,
+    val attachmentsSupported: Boolean,
+    val directReply: Boolean,
 )

@@ -3,8 +3,62 @@ package com.kuikagentbus.protocol
 import com.kuikagentbus.platform.currentTimeMillis
 import kotlin.random.Random
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
+
+/** Android 侧 taskMessages 缓存的一项；revision 只由本缓存单调推进 */
+data class BusTaskMessageCacheEntry(
+    val taskId: String,
+    val agentId: String,
+    val revision: Long,
+    val json: String,
+)
+
+/**
+ * 在 task 维度校验并接受一条 taskMessages，供 host 在同一把锁内调用
+ *
+ * 上游 payload 有正整数 revision 时沿用；没有时用当前 task 的 revision + 1，
+ * 并把生成的 revision 写回缓存 JSON。fetchedAt 只是抓取时间，不参与排序
+ * 返回 null 表示身份不符、revision 非法或旧/重复 revision，调用方不得替换缓存
+ */
+fun busTaskMessageCacheEntry(
+    current: BusTaskMessageCacheEntry?,
+    taskId: String,
+    expectedAgentId: String,
+    payloadJson: String,
+): BusTaskMessageCacheEntry? {
+    if (taskId.isBlank() || expectedAgentId.isBlank()) return null
+    val payload = runCatching { busParse(payloadJson).jsonObject }.getOrNull() ?: return null
+    if (payload.string("taskId") != taskId || payload.string("agentId") != expectedAgentId) return null
+    if (current != null && (current.taskId != taskId || current.agentId != expectedAgentId)) return null
+
+    val hasSuppliedRevision = payload.containsKey("revision")
+    val suppliedRevision = (payload["revision"] as? JsonPrimitive)
+        ?.takeIf { !it.isString }
+        ?.longOrNull
+    if (hasSuppliedRevision && (suppliedRevision == null || suppliedRevision <= 0L)) return null
+
+    val revision = suppliedRevision ?: ((current?.revision ?: 0L) + 1L).takeIf { it > 0L } ?: return null
+    if (current != null && revision <= current.revision) return null
+    val acceptedJson = if (hasSuppliedRevision) {
+        payloadJson
+    } else {
+        JsonObject(payload + ("revision" to JsonPrimitive(revision))).toString()
+    }
+    return BusTaskMessageCacheEntry(
+        taskId = taskId,
+        agentId = expectedAgentId,
+        revision = revision,
+        json = acceptedJson,
+    )
+}
+
+private fun JsonObject.string(key: String): String? =
+    (this[key] as? JsonPrimitive)?.contentOrNull
 
 /** Command payloads that match the BotBus 3.9 plain fixtures key for key. */
 object BusCommands {

@@ -8,16 +8,23 @@ import com.kuikagentbus.protocol.BusCommands
 import com.kuikagentbus.protocol.BusSendResult
 import com.kuikagentbus.protocol.BusStore
 import com.kuikagentbus.protocol.BusUploadAttachment
+import com.kuikagentbus.protocol.BusRetryCommand
+import com.kuikagentbus.protocol.BusRetryCommandDecision
 import com.kuikagentbus.protocol.busParse
+import com.kuikagentbus.protocol.busRetryCommandDecision
 import com.kuikagentbus.protocol.busSkillListKey
 import com.kuikagentbus.data.connection.DshBusUploadResult
 import com.kuikagentbus.data.connection.DshRelayModule
+import com.kuikagentbus.data.connection.DshRelayPhase
 import com.kuikagentbus.data.message.DshMessage
 import com.kuikagentbus.data.message.DshMessageRole
+import com.kuikagentbus.platform.currentTimeMillis
+import com.kuikagentbus.ui.home.BUS_APPROVAL_PAYLOAD_CHANGED
 import com.kuikagentbus.ui.home.BusApprovalQuestion
 import com.kuikagentbus.ui.home.BusHomeAgent
 import com.kuikagentbus.ui.home.BusHomeModelOption
 import com.kuikagentbus.ui.home.busAgentAsset
+import com.kuikagentbus.ui.home.busApprovalCommandRetryKey
 import com.kuikagentbus.ui.home.BusHomeView
 import com.kuikagentbus.ui.home.toHomeView
 import com.tencent.kuikly.core.timer.setTimeout
@@ -27,11 +34,112 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
 
 internal data class BusChatHistory(
     val messages: List<DshMessage>,
     val hasMore: Boolean,
+    val taskId: String,
+    val agentId: String,
+    val revision: Long,
 )
+
+internal const val BUS_CHAT_HISTORY_LIMIT: Int = 40
+internal const val BUS_CHAT_HISTORY_WAIT_MS: Long = 15_000
+
+internal data class BusChatHistoryKey(val agentId: String, val taskId: String)
+
+internal sealed class BusChatHistoryEvent {
+    data class Updated(val history: BusChatHistory) : BusChatHistoryEvent()
+    data object TimedOut : BusChatHistoryEvent()
+}
+
+internal data class BusChatHistoryRead(
+    val history: BusChatHistory?,
+    val event: BusChatHistoryEvent?,
+)
+
+/**
+ * 记录拉取的纯状态机：baseline 只随已应用的 revision 前进；
+ * 普通读缓存不会改 deadline，只有 begin（首次进入/重试）会新开 generation
+ */
+internal class BusChatHistoryTracker(private val timeoutMs: Long = BUS_CHAT_HISTORY_WAIT_MS) {
+    private var key: BusChatHistoryKey? = null
+    private var baselineRevision = 0L
+    private var generation = 0L
+    private var deadlineAt = 0L
+    private var waiting = false
+    private var timedOut = false
+    private var canAdoptInitialHistory = true
+
+    fun bind(nextKey: BusChatHistoryKey) {
+        canAdoptInitialHistory = false
+        if (key != nextKey) baselineRevision = 0L
+        key = nextKey
+        generation++
+        deadlineAt = 0L
+        waiting = false
+        timedOut = false
+    }
+
+    fun begin(nextKey: BusChatHistoryKey, nowMs: Long): Long {
+        canAdoptInitialHistory = false
+        if (key != nextKey) baselineRevision = 0L
+        key = nextKey
+        generation++
+        deadlineAt = nowMs + timeoutMs
+        waiting = true
+        timedOut = false
+        return generation
+    }
+
+    fun accept(history: BusChatHistory?, nowMs: Long): BusChatHistoryRead {
+        if (history == null) return BusChatHistoryRead(null, null)
+        val candidateKey = BusChatHistoryKey(history.agentId, history.taskId)
+        if (key == null) {
+            if (!canAdoptInitialHistory) return BusChatHistoryRead(null, null)
+            canAdoptInitialHistory = false
+            key = candidateKey
+            baselineRevision = history.revision
+            return BusChatHistoryRead(history, null)
+        }
+        if (key != candidateKey || timedOut || history.revision <= baselineRevision) {
+            return BusChatHistoryRead(null, null)
+        }
+        if (waiting && nowMs >= deadlineAt) {
+            waiting = false
+            timedOut = true
+            return BusChatHistoryRead(null, BusChatHistoryEvent.TimedOut)
+        }
+        baselineRevision = history.revision
+        if (!waiting) return BusChatHistoryRead(history, null)
+        waiting = false
+        return BusChatHistoryRead(history, BusChatHistoryEvent.Updated(history))
+    }
+
+    fun isWaiting(candidateKey: BusChatHistoryKey, candidateGeneration: Long): Boolean =
+        waiting && key == candidateKey && generation == candidateGeneration
+
+    fun acceptsPolling(candidateKey: BusChatHistoryKey): Boolean =
+        !timedOut && (key == null || key == candidateKey)
+
+    fun timeout(candidateKey: BusChatHistoryKey, candidateGeneration: Long, nowMs: Long): Boolean {
+        if (!isWaiting(candidateKey, candidateGeneration) || nowMs < deadlineAt) return false
+        waiting = false
+        timedOut = true
+        return true
+    }
+
+    fun invalidate() {
+        canAdoptInitialHistory = false
+        generation++
+        key = null
+        baselineRevision = 0L
+        deadlineAt = 0L
+        waiting = false
+        timedOut = false
+    }
+}
 
 internal data class BusChatStartRequest(
     val agentId: String,
@@ -124,6 +232,10 @@ internal data class BusChatTaskInfo(
     val canAutoApprove: Boolean = false,
     /** 挂着的审批/提问；空串表示没有 */
     val request: BusChatPendingRequest? = null,
+    /** 当前内容来自实时快照；缓存快照不能推进请求消失状态 */
+    val authoritative: Boolean = false,
+    /** FR-5.6：本机隐藏时记录的恢复基线 */
+    val updatedAt: String = "",
 )
 
 /**
@@ -131,8 +243,13 @@ internal data class BusChatTaskInfo(
  * 接旧 DSH 会话时实现同一接口，UI 不用改。
  */
 internal interface ConversationSource {
+    /** 当前是否真的连着电脑；缓存快照不能作为可发送依据 */
+    fun isConnected(): Boolean
     fun taskInfo(taskId: String): BusChatTaskInfo?
-    fun models(agentKey: String): List<BusHomeModelOption>
+    /** 实时快照有效但任务已消失；缓存里有旧任务也不能据此收起审批 */
+    fun taskMissingFromLiveSnapshot(taskId: String): Boolean
+    /** null = 暂时没有实时模型快照；空列表 = 连接器明确没有上报模型 */
+    fun models(agentKey: String): List<BusHomeModelOption>?
     fun agents(): List<BusChatAgentOption>
     /** null = 还没收到这台电脑的 skillList；空列表 = 电脑明确返回没有技能 */
     fun skills(agentKey: String, projectPath: String, taskId: String): List<BusChatSkill>?
@@ -151,10 +268,18 @@ internal interface ConversationSource {
     )
     fun workspaces(): List<BusChatWorkspace>
     fun artifacts(taskId: String): List<BusChatArtifact>
-    fun history(taskId: String): BusChatHistory?
-    fun fetchMessages(agentId: String, taskId: String)
+    fun history(agentId: String, taskId: String): BusChatHistory?
+    fun observeHistory(
+        agentId: String,
+        taskId: String,
+        onUpdated: (BusChatHistory) -> Unit,
+        onTimeout: () -> Unit,
+    )
+    /** 页面销毁或任务切换：使旧 generation、timer 与回调全部失效。 */
+    fun resetHistory()
+    fun fetchMessages(agentId: String, taskId: String, newGeneration: Boolean)
     fun startTask(request: BusChatStartRequest, onDone: (taskId: String?, error: String?) -> Unit)
-    fun followUp(
+    fun prepareFollowUp(
         agentId: String,
         taskId: String,
         prompt: String,
@@ -162,8 +287,9 @@ internal interface ConversationSource {
         effort: String,
         autoApprove: Boolean?,
         attachments: List<BusUploadAttachment> = emptyList(),
-        onDone: (ok: Boolean, error: String) -> Unit,
-    )
+    ): BusCommand
+
+    fun sendFollowUp(command: BusCommand, onDone: (BusChatSendOutcome) -> Unit)
 
     /** FR-9.1：先把附件字节传到电脑，再拿回来的 artifactId 拼进命令的 attachments */
     fun uploadAttachment(
@@ -172,7 +298,7 @@ internal interface ConversationSource {
         name: String,
         onDone: (DshBusUploadResult) -> Unit,
     )
-    fun interrupt(agentId: String, taskId: String, onDone: (ok: Boolean, error: String) -> Unit)
+    fun interrupt(agentId: String, taskId: String, runningRound: Long, onDone: (ok: Boolean, error: String) -> Unit)
 
     /** 协议 2.14：批准或拒绝一条挂起请求，可带选项答案 */
     fun approve(
@@ -223,6 +349,11 @@ internal interface ConversationSource {
 internal class BusChatSource(
     private val relay: DshRelayModule,
     private val pagerId: String,
+    /**
+     * 断网时的兜底：首页把最后一次快照存在本机，草稿页仍要能列出 Agent / 项目
+     * 有实时快照时不读它，避免把旧状态盖到新状态上
+     */
+    private val cachedHomeJson: () -> String? = { null },
 ) : ConversationSource {
     private val commandSender = BusCommandSender(RelayCommandTransport(relay, pagerId))
 
@@ -230,17 +361,28 @@ internal class BusChatSource(
      * 上一次发送没有拿到电脑确认（网络失败 / 60 秒未确认）的命令。
      * 同一操作再次点击时原样复用，保证 id 与 createdAt 不变、电脑按 id 去重。
      */
-    private val retryCommands = mutableMapOf<String, BusCommand>()
+    private val retryCommands = mutableMapOf<String, BusRetryCommand>()
+    private val historyTracker = BusChatHistoryTracker()
+    private var historyListener: BusChatHistoryListener? = null
 
-    fun homeView(): BusHomeView? = runCatching {
-        val json = relay.busHomeJson() ?: return null
-        val store = BusStore()
-        if (store.applySnapshot(busParse(json)) == null) return null
-        store.toHomeView()
-    }.getOrNull()
+    private data class BusChatHistoryListener(
+        val key: BusChatHistoryKey,
+        val onUpdated: (BusChatHistory) -> Unit,
+        val onTimeout: () -> Unit,
+    )
+
+    fun homeView(): BusHomeView? = busChatResolveHomeView(
+        live = runCatching { relay.busHomeJson() }.getOrNull(),
+        cached = { runCatching { cachedHomeJson() }.getOrNull() },
+    )
+
+    override fun isConnected(): Boolean =
+        runCatching { relay.status().phase == DshRelayPhase.READY }.getOrDefault(false)
 
     override fun taskInfo(taskId: String): BusChatTaskInfo? {
-        val view = homeView() ?: return null
+        val connected = isConnected()
+        val live = if (connected) busChatHomeView(runCatching { relay.busHomeJson() }.getOrNull()) else null
+        val view = live ?: busChatHomeView(runCatching { cachedHomeJson() }.getOrNull()) ?: return null
         val task = view.tasks.firstOrNull { it.id == taskId } ?: return null
         val connector = view.agents.firstOrNull { it.key == task.agentKey }
         return BusChatTaskInfo(
@@ -265,11 +407,22 @@ internal class BusChatSource(
                     questions = task.questions,
                 )
             },
+            authoritative = live != null,
+            updatedAt = task.updatedAt,
         )
     }
 
-    override fun models(agentKey: String): List<BusHomeModelOption> =
-        homeView()?.agents?.firstOrNull { it.key == agentKey }?.models.orEmpty()
+    override fun taskMissingFromLiveSnapshot(taskId: String): Boolean {
+        if (!isConnected()) return false
+        val live = busChatHomeView(runCatching { relay.busHomeJson() }.getOrNull()) ?: return false
+        return live.tasks.none { it.id == taskId }
+    }
+
+    override fun models(agentKey: String): List<BusHomeModelOption>? {
+        if (!isConnected()) return null
+        val live = busChatHomeView(runCatching { relay.busHomeJson() }.getOrNull()) ?: return null
+        return live.agents.firstOrNull { it.key == agentKey }?.models ?: emptyList()
+    }
 
     override fun agents(): List<BusChatAgentOption> =
         homeView()?.agents.orEmpty()
@@ -472,40 +625,68 @@ internal class BusChatSource(
         }
     }
 
-    override fun history(taskId: String): BusChatHistory? {
-        val raw = relay.busTaskMessages(taskId) ?: return null
-        val root = runCatching { busParse(raw).jsonObject }.getOrNull() ?: return null
-        val messages = (root["messages"] as? JsonArray)?.mapNotNull { item ->
-            val objectItem = item as? JsonObject ?: return@mapNotNull null
-            val id = objectItem.string("id")
-            if (id.isBlank()) return@mapNotNull null
-            val role = objectItem.string("role")
-            DshMessage(
-                id = id,
-                role = when (role) {
-                    "user" -> DshMessageRole.USER
-                    "tool" -> DshMessageRole.TOOL
-                    else -> DshMessageRole.ASSISTANT
-                },
-                content = objectItem.string("text"),
-                toolName = if (role == "tool") "tool" else null,
-                attachments = busChatAttachments(objectItem["attachments"]),
-                fileRefs = busChatFileRefs(objectItem["files"]),
-            )
-        } ?: return null
-        return BusChatHistory(
-            messages = messages,
-            hasMore = (root["hasMore"] as? JsonPrimitive)?.booleanOrNull == true,
-        )
+    override fun history(agentId: String, taskId: String): BusChatHistory? {
+        val candidate = busChatHistoryPayload(
+            json = relay.busTaskMessages(agentId, taskId),
+            agentId = agentId,
+            taskId = taskId,
+        ) ?: return null
+        val read = historyTracker.accept(candidate, currentTimeMillis())
+        when (val event = read.event) {
+            is BusChatHistoryEvent.Updated -> {
+                historyListener
+                    ?.takeIf { it.key == BusChatHistoryKey(agentId, taskId) }
+                    ?.onUpdated(event.history)
+            }
+            BusChatHistoryEvent.TimedOut -> {
+                historyListener
+                    ?.takeIf { it.key == BusChatHistoryKey(agentId, taskId) }
+                    ?.onTimeout()
+            }
+            null -> Unit
+        }
+        return read.history
     }
 
-    override fun fetchMessages(agentId: String, taskId: String) {        if (taskId.isBlank()) return
+    override fun observeHistory(
+        agentId: String,
+        taskId: String,
+        onUpdated: (BusChatHistory) -> Unit,
+        onTimeout: () -> Unit,
+    ) {
+        if (agentId.isBlank() || taskId.isBlank()) return
+        val key = BusChatHistoryKey(agentId, taskId)
+        historyTracker.bind(key)
+        historyListener = BusChatHistoryListener(key, onUpdated, onTimeout)
+    }
+
+    override fun resetHistory() {
+        historyListener = null
+        historyTracker.invalidate()
+    }
+
+    override fun fetchMessages(agentId: String, taskId: String, newGeneration: Boolean) {
+        if (agentId.isBlank() || taskId.isBlank()) return
+        val key = BusChatHistoryKey(agentId, taskId)
+        if (newGeneration) {
+            val generation = historyTracker.begin(key, currentTimeMillis())
+            // setTimeout 没有取消句柄；旧 timer 触发时由 taskId + generation 双重失效
+            setTimeout(pagerId, BUS_CHAT_HISTORY_WAIT_MS.toInt()) {
+                if (historyTracker.timeout(key, generation, currentTimeMillis())) {
+                    historyListener?.takeIf { it.key == key }?.onTimeout()
+                }
+            }
+        } else if (!historyTracker.acceptsPolling(key)) {
+            // 超时后保持缓存，普通轮询不能偷偷新开 waiting；用户点“重试”才 begin
+            return
+        }
         val commandId = BusCommands.newCommandId()
         val json = BusCommands.fetchMessages(
             commandId = commandId,
             createdAt = BusCommands.createdAt(),
             agentId = agentId,
             taskId = taskId,
+            limit = BUS_CHAT_HISTORY_LIMIT,
         )
         relay.busCommand(json) { }
     }
@@ -554,7 +735,7 @@ internal class BusChatSource(
         }
     }
 
-    override fun followUp(
+    override fun prepareFollowUp(
         agentId: String,
         taskId: String,
         prompt: String,
@@ -562,38 +743,23 @@ internal class BusChatSource(
         effort: String,
         autoApprove: Boolean?,
         attachments: List<BusUploadAttachment>,
-        onDone: (ok: Boolean, error: String) -> Unit,
-    ) {
-        sendCommand(
-            retryKey = listOf(
-                "followUp",
-                agentId,
-                taskId,
-                prompt,
-                model,
-                effort,
-                autoApprove?.toString().orEmpty(),
-                attachments.joinToString(",") { it.artifactId },
-            ).joinToString("|"),
-            build = { id, createdAt ->
-                BusCommands.followUp(
-                    commandId = id,
-                    createdAt = createdAt,
-                    agentId = agentId,
-                    taskId = taskId,
-                    prompt = prompt,
-                    model = model,
-                    effort = effort,
-                    autoApprove = autoApprove,
-                    attachments = attachments,
-                )
-            },
-        ) { result ->
-            when (result) {
-                is BusSendResult.Confirmed -> onDone(result.ok, result.error)
-                is BusSendResult.Failed -> onDone(false, operationFailure(result, "发送失败"))
-                else -> onDone(false, result.message)
-            }
+    ): BusCommand = commandSender.prepare { id, createdAt ->
+        BusCommands.followUp(
+            commandId = id,
+            createdAt = createdAt,
+            agentId = agentId,
+            taskId = taskId,
+            prompt = prompt,
+            model = model,
+            effort = effort,
+            autoApprove = autoApprove,
+            attachments = attachments,
+        )
+    }
+
+    override fun sendFollowUp(command: BusCommand, onDone: (BusChatSendOutcome) -> Unit) {
+        commandSender.send(command) { result ->
+            onDone(busChatSendOutcome(result))
         }
     }
 
@@ -606,14 +772,8 @@ internal class BusChatSource(
         onDone: (ok: Boolean, error: String) -> Unit,
     ) {
         sendCommand(
-            retryKey = listOf(
-                "approve",
-                agentId,
-                taskId,
-                requestId,
-                allow.toString(),
-                answers.entries.joinToString(";") { "${it.key}=${it.value.joinToString(",")}" },
-            ).joinToString("|"),
+            retryKey = busApprovalCommandRetryKey(agentId, taskId, requestId),
+            requireSamePayload = true,
             build = { id, createdAt ->
                 BusCommands.approve(
                     commandId = id,
@@ -643,9 +803,14 @@ internal class BusChatSource(
         relay.busUploadArtifact(dataUrl, contentType, name, onDone)
     }
 
-    override fun interrupt(agentId: String, taskId: String, onDone: (ok: Boolean, error: String) -> Unit) {
+    override fun interrupt(
+        agentId: String,
+        taskId: String,
+        runningRound: Long,
+        onDone: (ok: Boolean, error: String) -> Unit,
+    ) {
         sendCommand(
-            retryKey = listOf("interrupt", agentId, taskId).joinToString("|"),
+            retryKey = busChatInterruptRetryKey(agentId, taskId, runningRound),
             build = { id, createdAt ->
                 BusCommands.interrupt(
                     commandId = id,
@@ -752,11 +917,32 @@ internal class BusChatSource(
     private fun sendCommand(
         retryKey: String,
         build: (id: String, createdAt: String) -> String,
+        requireSamePayload: Boolean = false,
         onDone: (BusSendResult) -> Unit,
     ) {
-        val command = retryCommands[retryKey] ?: commandSender.prepare(build)
+        val previous = retryCommands[retryKey]
+        val decision = busRetryCommandDecision(previous, requireSamePayload, build)
+        if (decision == BusRetryCommandDecision.Reject) {
+            onDone(
+                BusSendResult.Failed(
+                    status = 0,
+                    body = BUS_APPROVAL_PAYLOAD_CHANGED,
+                    message = BUS_APPROVAL_PAYLOAD_CHANGED,
+                ),
+            )
+            return
+        }
+        val command = if (decision == BusRetryCommandDecision.Reuse) {
+            requireNotNull(previous).command
+        } else {
+            commandSender.prepare(build)
+        }
         commandSender.send(command) { result ->
-            if (result.retryable) retryCommands[retryKey] = command else retryCommands.remove(retryKey)
+            if (result.retryable) {
+                retryCommands[retryKey] = BusRetryCommand(command, result)
+            } else {
+                retryCommands.remove(retryKey)
+            }
             onDone(result)
         }
     }
@@ -767,6 +953,55 @@ internal class BusChatSource(
         else -> "$fallback（${result.status}）"
     }
 }
+
+/** taskMessages 的身份与 revision 闸门； fetchedAt 不参与新鲜度判断。 */
+internal fun busChatHistoryPayload(json: String?, agentId: String, taskId: String): BusChatHistory? {
+    if (json.isNullOrBlank() || agentId.isBlank() || taskId.isBlank()) return null
+    val root = runCatching { busParse(json).jsonObject }.getOrNull() ?: return null
+    if (root.string("taskId") != taskId || root.string("agentId") != agentId) return null
+    val revision = (root["revision"] as? JsonPrimitive)
+        ?.takeIf { !it.isString }
+        ?.longOrNull
+        ?: return null
+    if (revision <= 0L) return null
+    val messages = (root["messages"] as? JsonArray)?.mapNotNull { item ->
+        val objectItem = item as? JsonObject ?: return@mapNotNull null
+        val id = objectItem.string("id")
+        if (id.isBlank()) return@mapNotNull null
+        val role = objectItem.string("role")
+        DshMessage(
+            id = id,
+            role = when (role) {
+                "user" -> DshMessageRole.USER
+                "tool" -> DshMessageRole.TOOL
+                else -> DshMessageRole.ASSISTANT
+            },
+            content = objectItem.string("text"),
+            toolName = if (role == "tool") "tool" else null,
+            attachments = busChatAttachments(objectItem["attachments"]),
+            fileRefs = busChatFileRefs(objectItem["files"]),
+        )
+    } ?: return null
+    return BusChatHistory(
+        messages = messages,
+        hasMore = (root["hasMore"] as? JsonPrimitive)?.booleanOrNull == true,
+        taskId = taskId,
+        agentId = agentId,
+        revision = revision,
+    )
+}
+
+/** 快照 → 对话页用的首页数据；坏 JSON 返回 null，由调用方决定是否退回缓存 */
+internal fun busChatHomeView(json: String?): BusHomeView? = runCatching {
+    if (json.isNullOrBlank()) return null
+    val store = BusStore()
+    if (store.applySnapshot(busParse(json)) == null) return null
+    store.toHomeView()
+}.getOrNull()
+
+/** 实时快照优先，拿不到或解析不了才用首页缓存 */
+internal fun busChatResolveHomeView(live: String?, cached: () -> String?): BusHomeView? =
+    busChatHomeView(live) ?: busChatHomeView(cached())
 
 /** 把 Kuikly relay 适配成与 UI/平台无关的发送边界，便于 commonTest 用假 transport 覆盖。 */
 private class RelayCommandTransport(

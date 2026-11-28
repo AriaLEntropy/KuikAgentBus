@@ -25,6 +25,11 @@ class BusAgentSheetTest {
     @Test
     fun badgeMapsUnavailableDisabledAndDegraded() {
         assertEquals(BusAgentBadge("未安装", BusAgentBadgeKind.Muted), busAgentRowBadge(agent(available = false)))
+        // 没装时即使带启动错误，也只说「未安装」，避免和 Agent 栈的提醒规则打架
+        assertEquals(
+            BusAgentBadge("未安装", BusAgentBadgeKind.Muted),
+            busAgentRowBadge(agent(available = false, lastError = "本机未检测到 Hermes", status = "error")),
+        )
         assertEquals(BusAgentBadge("已停用", BusAgentBadgeKind.Muted), busAgentRowBadge(agent(enabled = false)))
         assertEquals(BusAgentBadge("需确认", BusAgentBadgeKind.Pending), busAgentRowBadge(agent(status = "degraded")))
         assertEquals(BusAgentBadge("异常", BusAgentBadgeKind.Error), busAgentRowBadge(agent(status = "error")))

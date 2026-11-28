@@ -10,18 +10,22 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
     private var listeners: [UInt: (NSDictionary) -> Void] = [:]
     private var listenerSeq: UInt = 0
     private var generation: Int64 = 0
+    private var retryTicket: Int64 = 0
+    private var reconnectScheduled = false
+    private var retryRequested = false
     private var connecting = false
     private var stopped = true
     private var loopback: DshRelayLoopbackServer?
     private var webSocket: URLSessionWebSocketTask?
     private var session: URLSession?
+    private var socketGeneration: Int64 = 0
     private var cipher: DshSecureCipher?
     private var accessSessionId = ""
     private var localToken = ""
     private var hostName = ""
     private var relayOrigin = ""
     private var hostId = ""
-    private var state: [String: Any] = ["phase": "IDLE", "message": "", "localPort": 0, "localToken": "", "hostId": "", "hostName": "", "relayOrigin": "", "paired": false, "generation": 0]
+    private var state: [String: Any] = ["phase": "IDLE", "message": "", "localPort": 0, "localToken": "", "hostId": "", "hostName": "", "relayOrigin": "", "paired": false, "generation": 0, "retryAt": 0, "upgrade": ""]
     private var pathMonitor: NWPathMonitor?
     private var pendingHello: (master: String, clientRandomB64: String, generation: Int64, origin: String)?
     private var pingTimer: Timer?
@@ -61,6 +65,12 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
         let current = state as NSDictionary
         lock.unlock()
         return current
+    }
+
+    private func isCurrent(_ generation: Int64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !stopped && self.generation == generation
     }
 
     @objc func pairFromQr(_ qr: String) -> NSDictionary {
@@ -123,6 +133,9 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
         }
         connecting = true
         stopped = false
+        retryTicket += 1
+        reconnectScheduled = false
+        retryRequested = false
         lock.unlock()
         registerNetwork()
         dropLoopback("new-connect")
@@ -133,17 +146,59 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
             hostName: hostName,
             relayOrigin: relayOrigin,
             paired: secrets.hasPairing(),
-            generation: generation
+            generation: generation,
+            retryAt: 0,
+            upgrade: ""
         )
         Thread.detachNewThread { [weak self] in
             self?.connectInternal()
         }
     }
 
-    @objc func disconnect() {
-        stopped = true
+    /** FR-4.6：立即使退避线程失效，并重新发起连接 */
+    @objc func retryNow() {
         lock.lock()
+        guard !stopped, state["phase"] as? String == "RECONNECTING" else {
+            lock.unlock()
+            return
+        }
+        retryTicket += 1
+        reconnectScheduled = false
+        retryRequested = true
+        let ticket = retryTicket
+        lock.unlock()
+        publish(phase: "CONNECTING", message: "正在重新连接", retryAt: 0)
+        Thread.detachNewThread { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard !self.stopped, self.retryTicket == ticket else {
+                self.lock.unlock()
+                return
+            }
+            self.reconnectScheduled = false
+            while self.connecting {
+                self.lock.unlock()
+                Thread.sleep(forTimeInterval: 0.02)
+                self.lock.lock()
+                guard !self.stopped, self.retryTicket == ticket else {
+                    self.lock.unlock()
+                    return
+                }
+            }
+            self.connecting = true
+            self.retryRequested = false
+            self.lock.unlock()
+            self.connectInternal()
+        }
+    }
+
+    @objc func disconnect() {
+        lock.lock()
+        stopped = true
         generation += 1
+        retryTicket += 1
+        reconnectScheduled = false
+        retryRequested = false
         connecting = false
         lock.unlock()
         unregisterNetwork()
@@ -177,12 +232,19 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
 
     private func connectInternal() {
         lock.lock()
+        guard !stopped else {
+            connecting = false
+            lock.unlock()
+            return
+        }
         generation += 1
         let myGeneration = generation
         lock.unlock()
         defer {
             lock.lock()
-            connecting = false
+            if myGeneration == generation {
+                connecting = false
+            }
             lock.unlock()
         }
         do {
@@ -200,7 +262,9 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
                 body: [:],
                 authorization: "Bearer \(clientToken)"
             )
+            guard isCurrent(myGeneration) else { return }
             if !(200...299).contains(ticket.http) {
+                if ticket.http == 412 { setHostUpgrade("请升级 App") }
                 throw NSError(
                     domain: "DshRelay",
                     code: ticket.http,
@@ -236,13 +300,21 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
             configuration.timeoutIntervalForRequest = .infinity
             configuration.timeoutIntervalForResource = .infinity
             let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+            lock.lock()
+            guard !stopped, generation == myGeneration else {
+                lock.unlock()
+                session.invalidateAndCancel()
+                return
+            }
             self.session = session
+            socketGeneration = myGeneration
+            lock.unlock()
             let socket = session.webSocketTask(with: request)
             webSocket = socket
             socket.resume()
             startTunnelPing(socket)
             send(hello, on: socket)
-            receive(on: socket)
+            receive(on: socket, generation: myGeneration)
         } catch {
             let message = relayNetworkMessage(error, origin: relayOrigin)
             NSLog("[DshRelay] connect failed: %@", message)
@@ -257,9 +329,10 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
-        let myGeneration = generation
+        let current = !stopped && session === self.session &&
+            generation == self.generation && socketGeneration == self.generation
         lock.unlock()
-        if stopped || myGeneration != currentGeneration() { return }
+        guard current else { return }
         if let error {
             let message = relayNetworkMessage(error, origin: relayOrigin)
             NSLog("[DshRelay] relay socket failed: %@", message)
@@ -268,23 +341,23 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
         scheduleReconnect()
     }
 
-    private func receive(on socket: URLSessionWebSocketTask) {
+    private func receive(on socket: URLSessionWebSocketTask, generation: Int64) {
         socket.receive { [weak self] result in
-            guard let self else { return }
+            guard let self, self.isCurrent(generation) else { return }
             switch result {
             case .failure(let error):
-                if !self.stopped {
+                if self.isCurrent(generation) {
                     let message = self.relayNetworkMessage(error, origin: self.relayOrigin)
                     NSLog("[DshRelay] relay socket failed: %@", message)
                     self.publish(phase: "ERROR", message: message)
                     self.scheduleReconnect()
                 }
             case .success(let message):
-                if self.stopped { return }
+                if !self.isCurrent(generation) { return }
                 if case .string(let text) = message {
                     self.handleOuter(text)
                 }
-                self.receive(on: socket)
+                self.receive(on: socket, generation: generation)
             }
         }
     }
@@ -329,13 +402,30 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func startLoopback(myGeneration: Int64, origin: String) {
+        guard isCurrent(myGeneration) else { return }
         dropLoopback("replace")
         localToken = DshSealedTunnelCrypto.encodeBase64Url(DshSealedTunnelCrypto.randomBytes(24))
-        let server = DshRelayLoopbackServer(token: localToken) { [weak self] type, payload, channel in
-            self?.sendInner(type: type, payload: payload, channel: channel)
-        }
+        let serverToken = localToken
+        let server = DshRelayLoopbackServer(
+            token: serverToken,
+            sendInner: { [weak self] type, payload, channel in
+                self?.sendInner(type: type, payload: payload, channel: channel)
+            },
+            onHttpResult: { [weak self] status, path, final in
+                guard let self else { return }
+                self.lock.lock()
+                let current = !self.stopped && self.generation == myGeneration && self.localToken == serverToken
+                self.lock.unlock()
+                guard current else { return }
+                self.handleHostHttpResult(status: status, path: path, final: final)
+            }
+        )
         do {
             let port = try server.start()
+            guard isCurrent(myGeneration) else {
+                server.stop()
+                return
+            }
             loopback = server
             NSLog("[DshRelay] loopback listening port=%d", port)
             publish(
@@ -430,18 +520,60 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func scheduleReconnect() {
-        if stopped { return }
+        lock.lock()
+        guard !stopped, !reconnectScheduled, !retryRequested else {
+            lock.unlock()
+            return
+        }
+        reconnectScheduled = true
+        retryTicket += 1
+        let ticket = retryTicket
+        let retryAt = Int64(Date().timeIntervalSince1970 * 1000) + 2_000
+        lock.unlock()
         stopTunnelPing()
         dropLoopback("reconnect")
-        publish(phase: "RECONNECTING", message: "扫码连接重试中", localPort: 0, localToken: "")
+        publish(phase: "RECONNECTING", message: "扫码连接重试中", localPort: 0, localToken: "", retryAt: retryAt)
         Thread.detachNewThread { [weak self] in
             Thread.sleep(forTimeInterval: 2)
-            guard let self, !self.stopped else { return }
+            guard let self else { return }
             self.lock.lock()
-            let already = self.connecting
-            if !already { self.connecting = true }
+            guard !self.stopped, self.retryTicket == ticket else {
+                self.lock.unlock()
+                return
+            }
+            self.reconnectScheduled = false
+            while self.connecting {
+                self.lock.unlock()
+                Thread.sleep(forTimeInterval: 0.02)
+                self.lock.lock()
+                guard !self.stopped, self.retryTicket == ticket else {
+                    self.lock.unlock()
+                    return
+                }
+            }
+            self.connecting = true
             self.lock.unlock()
-            if !already { self.connectInternal() }
+            self.connectInternal()
+        }
+    }
+
+    private func setHostUpgrade(_ message: String) {
+        publish(upgrade: message)
+    }
+
+    private func clearHostUpgrade() {
+        lock.lock()
+        let current = state["upgrade"] as? String ?? ""
+        lock.unlock()
+        if !current.isEmpty { publish(upgrade: "") }
+    }
+
+    private func handleHostHttpResult(status: Int, path: String, final: Bool) {
+        guard final, path.hasPrefix("/bus/snapshot") else { return }
+        if status == 412 {
+            setHostUpgrade("请升级 App")
+        } else if status == 200 {
+            clearHostUpgrade()
         }
     }
 
@@ -588,7 +720,9 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
             self.lock.lock()
             let phase = self.state["phase"] as? String ?? ""
             self.lock.unlock()
-            if phase != "READY" && phase != "CONNECTING" && phase != "HANDSHAKING" {
+            if phase == "RECONNECTING" {
+                self.retryNow()
+            } else if phase != "READY" && phase != "CONNECTING" && phase != "HANDSHAKING" {
                 Thread.detachNewThread {
                     self.lock.lock()
                     let already = self.connecting
@@ -607,20 +741,22 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func publish(
-        phase: String,
-        message: String,
+        phase: String? = nil,
+        message: String? = nil,
         localPort: Int? = nil,
         localToken: String? = nil,
         hostId: String? = nil,
         hostName: String? = nil,
         relayOrigin: String? = nil,
         paired: Bool? = nil,
-        generation: Int64? = nil
+        generation: Int64? = nil,
+        retryAt: Int64? = nil,
+        upgrade: String? = nil
     ) {
         lock.lock()
         var next = state
-        next["phase"] = phase
-        next["message"] = message
+        if let phase { next["phase"] = phase }
+        if let message { next["message"] = message }
         if let localPort { next["localPort"] = localPort }
         if let localToken { next["localToken"] = localToken }
         if let hostId { next["hostId"] = hostId }
@@ -628,6 +764,8 @@ final class DshRelayRuntime: NSObject, URLSessionWebSocketDelegate {
         if let relayOrigin { next["relayOrigin"] = relayOrigin }
         if let paired { next["paired"] = paired }
         if let generation { next["generation"] = generation }
+        if let retryAt { next["retryAt"] = retryAt }
+        if let upgrade { next["upgrade"] = upgrade }
         state = next
         let blocks = Array(listeners.values)
         lock.unlock()

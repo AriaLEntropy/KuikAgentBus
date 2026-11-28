@@ -9,9 +9,9 @@ import com.tencent.kuikly.core.base.attr.ImageUri
 import com.tencent.kuikly.core.directives.vbind
 import com.tencent.kuikly.core.directives.vif
 import com.tencent.kuikly.core.views.Image
-import com.tencent.kuikly.core.views.Input
-import com.tencent.kuikly.core.views.InputView
 import com.tencent.kuikly.core.views.Text
+import com.tencent.kuikly.core.views.TextArea
+import com.tencent.kuikly.core.views.TextAreaView
 import com.kuikagentbus.ui.home.busAgentIconIsPhoto
 import com.tencent.kuikly.core.views.View
 
@@ -29,7 +29,7 @@ private val BUS_CHAT_CHIP_LABEL_MAX: Float get() = busChatPx(150f)
 /** 模型芯片文字上限，超长省略 */
 private val BUS_CHAT_MODEL_LABEL_MAX: Float get() = busChatPx(110f)
 
-/** 透明底：Kuikly 没有 transparent 常量，Input 需要把宿主底色露出来 */
+/** 透明底：Kuikly 没有 transparent 常量，输入框需要把宿主底色露出来 */
 private val busChatComposerTransparent: Color = Color(0x00000000)
 
 /** 发送键的三种形态：上箭头发送、方块中断、浅灰禁用 */
@@ -38,19 +38,28 @@ private enum class BusChatSendState { Send, Stop, Disabled }
 /** 发送键当前形态；sending 只影响可点性与透明度，不改形态 */
 private data class BusChatSendVisual(val state: BusChatSendState, val busy: Boolean)
 
+internal data class BusChatComposerAccess(val blocked: Boolean, val hint: String)
+
+/** 离线与只读都会锁住输入，但必须说明各自的原因 */
+internal fun busChatComposerAccess(controllable: Boolean, computerOnline: Boolean): BusChatComposerAccess = when {
+    !computerOnline -> BusChatComposerAccess(blocked = true, hint = "电脑离线")
+    !controllable -> BusChatComposerAccess(blocked = true, hint = BUS_CHAT_READONLY_HINT)
+    else -> BusChatComposerAccess(blocked = false, hint = "")
+}
+
 /**
  * 发送键形态推导
  *
- * 只读优先于运行中：只读会话连停止都不该点；空闲且草稿为空时降级为禁用，
+ * 不可输入优先于运行中：离线或只读会话连停止都不该点；空闲且草稿为空时降级为禁用，
  * 这样空输入不会亮起一颗假的实心键
  */
 private fun busChatSendVisual(
     running: Boolean,
-    readOnly: Boolean,
+    blocked: Boolean,
     sending: Boolean,
 ): BusChatSendVisual {
     val state = when {
-        readOnly -> BusChatSendState.Disabled
+        blocked -> BusChatSendState.Disabled
         running -> BusChatSendState.Stop
         else -> BusChatSendState.Send
     }
@@ -68,9 +77,10 @@ internal fun ViewContainer<*, *>.BusChatComposer(
     draft: () -> String,
     placeholder: () -> String,
     running: () -> Boolean,
-    readOnly: () -> Boolean,
+    access: () -> BusChatComposerAccess,
     sending: () -> Boolean,
     modelLabel: () -> String,
+    showModel: () -> Boolean,
     workspaceLabel: () -> String,
     agentName: () -> String,
     agentAvatar: String,
@@ -93,7 +103,7 @@ internal fun ViewContainer<*, *>.BusChatComposer(
     pendingImages: () -> List<BusChatPendingImage>,
     onRemovePendingImage: (String) -> Unit,
     onRetryPendingImage: (String) -> Unit,
-    inputRef: (InputView) -> Unit,
+    inputRef: (TextAreaView) -> Unit,
 ) {
     View {
         attr {
@@ -113,10 +123,10 @@ internal fun ViewContainer<*, *>.BusChatComposer(
             )
             marginBottom(keyboardHeight())
             // 这里不能对 marginBottom 做动画：Kuikly 的布局动画会让画面先动、
-            // 原生输入框后动（甚至停在旧位置），输入框的 canvas 与原生 hit target 会错位。
-            // 键盘自己已经有上浮动画，输入条直接跳到最终位置，正确性优先。
+            // 原生输入框后动（甚至停在旧位置），输入框的 canvas 与原生 hit target 会错位
+            // 键盘自己已经有上浮动画，输入条直接跳到最终位置，正确性优先
         }
-        // FR-9.1 待发送图片：输入框上方的缩略图条；上传/失败状态由列表本身带。
+        // FR-9.1 待发送图片：输入框上方的缩略图条；上传/失败状态由列表本身带
         // 键只拼 id/状态/错误，不拿整段 base64 做相等比较
         vbind({
             pendingImages().joinToString("|") { "${it.localId}:${it.status}:${it.error}" }
@@ -128,8 +138,8 @@ internal fun ViewContainer<*, *>.BusChatComposer(
                 onRetry = onRetryPendingImage,
             )
         }
-        // 只读说明：贴在芯片行上方，一行灰字，不带图标底盘
-        vif({ readOnly() }) {
+        // 离线或只读说明：贴在芯片行上方，一行灰字，不带图标底盘
+        vif({ access().blocked }) {
             View {
                 attr {
                     flexDirectionRow()
@@ -145,7 +155,7 @@ internal fun ViewContainer<*, *>.BusChatComposer(
                 }
                 Text {
                     attr {
-                        text(BUS_CHAT_READONLY_HINT)
+                        text(access().hint)
                         fontSize(busChatPx(11.5f))
                         lineHeight(busChatPx(11.5f))
                         color(palette.mut)
@@ -161,7 +171,7 @@ internal fun ViewContainer<*, *>.BusChatComposer(
         // 第一条消息发出前随时可以回来改；已创建会话后整行不占位
         View {
             attr {
-                val show = draftMode() && !readOnly()
+                val show = draftMode() && !access().blocked
                 val h = if (show) busChatPx(62f) else 0f
                 height(h)
                 overflow(true)
@@ -216,24 +226,28 @@ internal fun ViewContainer<*, *>.BusChatComposer(
                 }
             }
         }
-        // 只读时整条胶囊压到 .55 并锁住加号与发送键，所以按只读态重建这一层
-        vbind({ readOnly() }) {
-            val dimmed = readOnly()
+        // 离线或只读时整条胶囊压到 .55 并锁住加号与发送键，所以按访问态重建这一层
+        vbind({ access() }) {
+            val dimmed = access().blocked
             View {
                 attr {
-                    height(BusChatTokens.capsuleHeight)
+                    minHeight(BusChatTokens.capsuleHeight)
                     opacity(if (dimmed) 0.55f else 1f)
                 }
                 // Kuikly 一个节点只支持一层 boxShadow。设计稿的 0 1 2 接触影
                 // 在真机上会变成一条硬边，这里只保留 0 12 30 的软影
                 View {
                     attr {
-                        height(BusChatTokens.capsuleHeight)
+                        // 单行时仍是 44 的胶囊；多行时跟着输入框长高
+                        // 圆键、模型芯片贴底：换行时输入区向上长，操作键不要跟着漂到中间
+                        minHeight(BusChatTokens.capsuleHeight)
                         flexDirectionRow()
-                        alignItemsCenter()
-                        // 44 定高里上下各让 7，28 的圆键居中；横向同样 7
+                        alignItemsFlexEnd()
+                        // 44 定高里上下各让 7；28 的圆键贴底后离下沿 7，横向同样 7
                         paddingLeft(BusChatTokens.capsuleInset)
                         paddingRight(BusChatTokens.capsuleInset)
+                        paddingTop(BusChatTokens.capsuleInset)
+                        paddingBottom(BusChatTokens.capsuleInset)
                         borderRadius(BusChatTokens.capsuleRadius)
                         backgroundColor(palette.surface)
                         border(Border(1f, BorderStyle.SOLID, palette.surfaceBorder))
@@ -262,64 +276,82 @@ internal fun ViewContainer<*, *>.BusChatComposer(
                     }
                 }
                 // 输入：占位文案在 attr 里读，运行态切换只更新属性，不重建输入框
-                Input {
-                    ref { viewRef -> viewRef.view?.let(inputRef) }
+                // 用 TextArea 而不是单行 Input：回车插入换行；1~4 行内自动长高，
+                // 超过上限后输入框内部滚动。maxHeight 取行高的整数倍，
+                // 否则原生输入框会停在半行上，圆角上沿会切出一条半截字
+                View {
                     attr {
                         flex(1f)
-                        height(busChatPx(28f))
+                        // 原生 TextArea 固定 top gravity，靠外层留出单行文字的居中量
+                        // 四行高度仍留给输入框本身，不把最后一行裁掉
+                        paddingTop(busChatPx(4f))
                         marginLeft(busChatPx(7f))
                         marginRight(busChatPx(7f))
-                        fontSize(busChatPx(14.5f))
-                        color(palette.ink)
-                        placeholder(placeholder())
-                        placeholderColor(palette.faint)
-                        backgroundColor(busChatComposerTransparent)
                     }
-                    event {
-                        textDidChange { onDraftChange(it.text) }
-                        keyboardHeightChange { onKeyboardHeightChange(it.height) }
-                        inputFocus { onInputFocusChange(true) }
-                        inputBlur {
-                            onInputFocusChange(false)
-                            onKeyboardHeightChange(0f)
+                    TextArea {
+                        ref { viewRef -> viewRef.view?.let(inputRef) }
+                        attr {
+                            editable(!dimmed)
+                            minHeight(busChatPx(24f))
+                            maxHeight(busChatPx(80f))
+                            lineHeight(busChatPx(20f))
+                            fontSize(busChatPx(14.5f))
+                            color(palette.ink)
+                            placeholder(placeholder())
+                            placeholderColor(palette.faint)
+                            backgroundColor(busChatComposerTransparent)
+                        }
+                        event {
+                            textDidChange { onDraftChange(it.text) }
+                            keyboardHeightChange { onKeyboardHeightChange(it.height) }
+                            inputFocus { onInputFocusChange(true) }
+                            inputBlur {
+                                onInputFocusChange(false)
+                                onKeyboardHeightChange(0f)
+                            }
                         }
                     }
                 }
-                // 模型芯片：文案 + 右侧小箭头，只读时点了没反应
-                vbind({ modelLabel() }) {
-                    View {
-                        attr {
-                            flexDirectionRow()
-                            alignItemsCenter()
-                            marginRight(busChatPx(7f))
-                        }
-                        event { click { if (!dimmed) onModel() } }
-                        Text {
+                // 模型芯片：只有连接器确实上报 models 时才出现
+                vif({ showModel() }) {
+                    vbind({ modelLabel() }) {
+                        View {
                             attr {
-                                text(modelLabel())
-                                fontSize(BusChatTokens.modelChip)
-                                lineHeight(BusChatTokens.modelChip)
-                                fontWeightSemiBold()
-                                color(palette.ink2)
-                                letterSpacing(busChatPx(-0.1f))
-                                maxWidth(BUS_CHAT_MODEL_LABEL_MAX)
-                                lines(1)
-                                textOverFlowTail()
+                                flexDirectionRow()
+                                alignItemsCenter()
+                                // 跟圆键同高再贴底：单行时看起来仍和旧版一样垂直居中，
+                                // 多行时整组跟着圆键沉到底部，文字不会被单独压到最下面
+                                height(BusChatTokens.roundKey)
+                                marginRight(busChatPx(7f))
                             }
-                        }
-                        Image {
-                            attr {
-                                src(ImageUri.commonAssets("chevron-down.svg"))
-                                size(BusChatTokens.modelChevron, BusChatTokens.modelChevron)
-                                tintColor(palette.mut)
-                                marginLeft(busChatPx(2f))
+                            event { click { if (!dimmed) onModel() } }
+                            Text {
+                                attr {
+                                    text(modelLabel())
+                                    fontSize(BusChatTokens.modelChip)
+                                    lineHeight(BusChatTokens.modelChip)
+                                    fontWeightSemiBold()
+                                    color(palette.ink2)
+                                    letterSpacing(busChatPx(-0.1f))
+                                    maxWidth(BUS_CHAT_MODEL_LABEL_MAX)
+                                    lines(1)
+                                    textOverFlowTail()
+                                }
+                            }
+                            Image {
+                                attr {
+                                    src(ImageUri.commonAssets("chevron-down.svg"))
+                                    size(BusChatTokens.modelChevron, BusChatTokens.modelChevron)
+                                    tintColor(palette.mut)
+                                    marginLeft(busChatPx(2f))
+                                }
                             }
                         }
                     }
                 }
                 // 发送键：形态由运行中/只读/空草稿三件事决定
-                vbind({ busChatSendVisual(running(), readOnly(), sending()) }) {
-                    val visual = busChatSendVisual(running(), readOnly(), sending())
+                vbind({ busChatSendVisual(running(), access().blocked, sending()) }) {
+                    val visual = busChatSendVisual(running(), access().blocked, sending())
                     val stop = visual.state == BusChatSendState.Stop
                     val disabled = visual.state == BusChatSendState.Disabled
                     View {
@@ -329,14 +361,12 @@ internal fun ViewContainer<*, *>.BusChatComposer(
                             alignItemsCenter()
                             justifyContentCenter()
                             backgroundColor(if (disabled) palette.chip else palette.solid)
-                            opacity(
-                                if (visual.state == BusChatSendState.Send && visual.busy) 0.6f else 1f,
-                            )
+                            opacity(if (visual.busy) 0.6f else 1f)
                         }
                         event {
                             click {
                                 when (visual.state) {
-                                    BusChatSendState.Stop -> onStop()
+                                    BusChatSendState.Stop -> if (!visual.busy) onStop()
                                     BusChatSendState.Send -> if (!visual.busy) onSend()
                                     BusChatSendState.Disabled -> Unit
                                 }

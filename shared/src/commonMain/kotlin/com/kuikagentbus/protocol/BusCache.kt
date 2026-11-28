@@ -12,11 +12,12 @@ import kotlinx.serialization.json.contentOrNull
  */
 object BusCacheScope {
     fun bus(hostId: String): String = "bus:$hostId"
+    fun hiddenTasks(hostId: String): String = "bus:hidden:$hostId"
     fun relay(hostId: String): String = "relay:$hostId"
     fun ssh(profile: String): String = "ssh:$profile"
 
     /** Scopes owned by one Relay-paired computer and cleared together on removal. */
-    fun hostScopes(hostId: String): List<String> = listOf(bus(hostId), relay(hostId))
+    fun hostScopes(hostId: String): List<String> = listOf(bus(hostId), hiddenTasks(hostId), relay(hostId))
 }
 
 interface BusSnapshotCache {

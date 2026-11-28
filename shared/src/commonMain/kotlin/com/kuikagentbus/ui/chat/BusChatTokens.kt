@@ -104,12 +104,10 @@ internal object BusChatTokens {
 
     // ---------- 顶部玻璃 ----------
 
-    /**
-     * 顶栏玻璃板的底色：稿子是 `rgba(243,243,246, α)`，α 由「渐变 × mask」合成
-     *
-     * 原来这里存的是五档合成前的渐变值（.90/.72/.42/.16/0），少乘了稿子那条
-     * `mask-image`，尾巴比设计硬；底色单独存一个，α 在渲染处按合成表给
-     */
+    /** 状态栏淡紫，沿用原聊天页截图 */
+    val glassTop: Color = Color(0xFFF1F0F4)
+
+    /** 顶栏实底与渐隐共用原玻璃色，交界不会出现色差硬边 */
     val glassBase: Color = Color(0xFFF3F3F6)
 
     // ---------- 顶部遮罩（正文化下去，至少四档） ----------
@@ -142,6 +140,9 @@ internal object BusChatTokens {
 
     /** 顶栏上边距 4 */
     val navTop: Float get() = px(4f)
+
+    /** 顶栏内容高度 42 = 4 上边距 + 38 钮 */
+    val headerHeight: Float get() = px(42f)
 
     /** 玻璃圆钮 38 */
     val iconButton: Float get() = px(38f)
@@ -247,18 +248,11 @@ internal object BusChatTokens {
     /** 面板最大高度占比 74% */
     const val sheetMaxRatio: Float = 0.74f
 
-    /**
-     * 顶栏玻璃板高度 94 = 顶栏 42 + 稿子的 `padding-bottom: 52`
-     *
-     * 中间那版收到 24 是矫枉过正：24 只盖到顶栏的一半，正文滚到顶栏下沿时
-     * 既没有被压住也没有被化开，是一条硬切 + 一小段很陡的雾，看起来更突兀。
-     * 按稿子回到 94，并把「渐变 × mask」合成成一条真正柔和的尾巴（见
-     * BusChatGlassBackdrop 的分段表）
-     */
-    val glassHeight: Float get() = px(94f)
+    /** 顶栏下方 56 渐隐，色标节奏与主页一致 */
+    val glassHeight: Float get() = px(56f)
 
-    /** 底部淡出 44：对齐 HTML 的 mask 长度，配合列表 44 的底部留白 */
-    val bottomFade: Float get() = px(44f)
+    /** 底部淡出 96：沿用主页三段节奏，列表留白与渐隐等高 */
+    val bottomFade: Float get() = px(96f)
 
     /** 空状态字标 29 / 1.15 */
     val wordmark: Float get() = px(29f)
@@ -299,6 +293,7 @@ internal data class BusChatPalette(
     val warn: Color,
     val bad: Color,
     val kuik: Color,
+    val glassTop: Color,
     val glassBase: Color,
     val fade0: Color,
     val fade14: Color,
@@ -332,6 +327,7 @@ private val busChatLightPalette = BusChatPalette(
     warn = BusChatTokens.warn,
     bad = BusChatTokens.bad,
     kuik = BusChatTokens.kuik,
+    glassTop = BusChatTokens.glassTop,
     glassBase = BusChatTokens.glassBase,
     fade0 = BusChatTokens.fade0,
     fade14 = BusChatTokens.fade14,
@@ -378,6 +374,7 @@ internal fun busChatPalette(colors: DshColorTokens): BusChatPalette {
         warn = colors.stateWarnPrimary,
         bad = colors.stateErrorSecondary,
         kuik = Color(0xFFB3A6E1),
+        glassTop = bg,
         glassBase = bg,
         fade0 = bg.opacity(0f),
         fade14 = bg.opacity(0.14f),

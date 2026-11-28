@@ -15,7 +15,9 @@ import com.tencent.kuikly.core.directives.vif
 import com.tencent.kuikly.core.layout.FlexWrap
 import com.tencent.kuikly.core.reactive.collection.ObservableList
 import com.tencent.kuikly.core.views.Image
+import com.tencent.kuikly.core.views.KRNestedScrollMode
 import com.tencent.kuikly.core.views.List
+import com.tencent.kuikly.core.views.Scroller
 import com.tencent.kuikly.core.views.Text
 import com.tencent.kuikly.core.views.View
 
@@ -40,6 +42,8 @@ internal fun ViewContainer<*, *>.BusApprovalBoard(
     items: List<BusApprovalItem>,
     filter: String,
     answered: () -> BusApprovalAnswered,
+    phases: () -> Map<String, BusApprovalRequestState>,
+    expandedDetails: () -> Set<String>,
     selection: () -> Map<String, List<String>>,
     busyKey: () -> String,
     error: () -> String,
@@ -52,6 +56,7 @@ internal fun ViewContainer<*, *>.BusApprovalBoard(
     onToggleOption: (BusApprovalItem, BusApprovalQuestion, String) -> Unit,
     onAnswer: (BusApprovalItem, Boolean, Map<String, List<String>>) -> Unit,
     onOpenTask: (BusApprovalItem) -> Unit,
+    onToggleDetail: (String) -> Unit,
     onScrollY: (Float) -> Unit,
 ) {
     View {
@@ -77,6 +82,7 @@ internal fun ViewContainer<*, *>.BusApprovalBoard(
                     items = items,
                     filter = filter,
                     answered = answered,
+                    phases = phases,
                     palette = palette,
                     onClick = { onFilter(tabId) },
                 )
@@ -143,19 +149,22 @@ internal fun ViewContainer<*, *>.BusApprovalBoard(
                             is BusApprovalRow.Card -> BusApprovalCard(
                                 item = row.item,
                                 answered = answered,
+                                phases = phases,
+                                expandedDetails = expandedDetails,
                                 selection = selection,
                                 busyKey = busyKey,
                                 palette = palette,
                                 onToggleOption = onToggleOption,
                                 onAnswer = onAnswer,
                                 onOpenTask = onOpenTask,
+                                onToggleDetail = onToggleDetail,
                             )
 
                             is BusApprovalRow.Empty -> {
                                 vif({ loading() }) {
                                     BusApprovalLoadingRow(palette)
                                 }
-                                vif({ !loading() && !busApprovalHasOpenItems(items, filter, answered()) }) {
+                                vif({ !loading() && !busApprovalHasOpenItems(items, filter, answered(), phases()) }) {
                                     BusApprovalEmptyState(palette, emptyTitle, emptySub)
                                 }
                                 View { attr { height(BOTTOM_INSET) } }
@@ -199,16 +208,31 @@ private val BUS_APPROVAL_FILTER_IDS = listOf(
 private fun ViewContainer<*, *>.BusApprovalCard(
     item: BusApprovalItem,
     answered: () -> BusApprovalAnswered,
+    phases: () -> Map<String, BusApprovalRequestState>,
+    expandedDetails: () -> Set<String>,
     selection: () -> Map<String, List<String>>,
     busyKey: () -> String,
     palette: BusHomePalette,
     onToggleOption: (BusApprovalItem, BusApprovalQuestion, String) -> Unit,
     onAnswer: (BusApprovalItem, Boolean, Map<String, List<String>>) -> Unit,
     onOpenTask: (BusApprovalItem) -> Unit,
+    onToggleDetail: (String) -> Unit,
 ) {
     val quickSend = busApprovalQuickSend(item)
+    val directReply = busApprovalRequiresDirectReply(item)
     val commandText = busApprovalCommandText(item)
+    val summaryText = busApprovalSummaryText(item)
     val proseLines = busApprovalProseLines(item)
+    val phase = { phases()[item.key] ?: BusApprovalRequestState(item.key) }
+    val canAnswer = { busApprovalCanAnswer(phase().phase) && answered()[item.key] == null }
+    val terminal = {
+        answered()[item.key] != null || phase().phase in listOf(
+            BusApprovalPhase.Answered,
+            BusApprovalPhase.DesktopHandled,
+            BusApprovalPhase.Invalid,
+        )
+    }
+    val titleSuffix = { busApprovalPhaseLabel(phase().phase, answered()[item.key], item.replyOnly) }
     View {
         attr {
             flexDirectionColumn()
@@ -224,11 +248,11 @@ private fun ViewContainer<*, *>.BusApprovalCard(
             paddingBottom(CARD_BOTTOM)
             marginBottom(CARD_GAP)
             // 已处理：留在原位、压暗，不再响应点击（快照还会把它投回来）
-            opacity(if (answered()[item.key] != null) ANSWERED_OPACITY else 1f)
+            opacity(if (terminal()) ANSWERED_OPACITY else 1f)
         }
         event {
             click {
-                if (answered()[item.key] == null && busyKey() != item.key) onOpenTask(item)
+                if (canAnswer() && busyKey() != item.key) onOpenTask(item)
             }
         }
 
@@ -240,7 +264,7 @@ private fun ViewContainer<*, *>.BusApprovalCard(
             }
             Text {
                 attr {
-                    text(busApprovalTitle(item, answered()))
+                    text(if (titleSuffix().isBlank()) item.title else "${item.title}（${titleSuffix()}）")
                     fontSize(BusHomeTokens.fontSizeTitle)
                     fontWeightBold()
                     color(palette.textPrimary)
@@ -300,184 +324,360 @@ private fun ViewContainer<*, *>.BusApprovalCard(
             }
         }
 
-        // 命令 / 改动块（等宽、#F5F5F7 底）
-        if (commandText.isNotBlank()) {
-            View {
+        if (summaryText.isNotBlank()) {
+            Text {
                 attr {
-                    marginTop(COMMAND_BLOCK_TOP)
-                    borderRadius(COMMAND_BLOCK_RADIUS)
-                    backgroundColor(BusHomeTokens.field)
-                    paddingLeft(COMMAND_BLOCK_SIDE)
-                    paddingRight(COMMAND_BLOCK_SIDE)
-                    paddingTop(COMMAND_BLOCK_VERTICAL)
-                    paddingBottom(COMMAND_BLOCK_VERTICAL)
+                    text(summaryText)
+                    fontSize(QUESTION_FONT)
+                    lineHeight(QUESTION_LINE_HEIGHT)
+                    color(palette.textPrimary)
+                    marginTop(META_ROW_TOP)
+                }
+            }
+        }
+
+        // 命令 / 改动块默认只预览三行，展开后交给固定高度 Scroller 显示完整文本
+        if (commandText.isNotBlank()) {
+            BusApprovalDetailBlock(
+                detailText = commandText,
+                monospace = true,
+                expanded = { item.key in expandedDetails() },
+                palette = palette,
+                onToggle = { onToggleDetail(item.key) },
+            )
+        } else if (item.detail.isNotBlank()) {
+            BusApprovalDetailBlock(
+                detailText = item.detail,
+                monospace = false,
+                expanded = { item.key in expandedDetails() },
+                palette = palette,
+                onToggle = { onToggleDetail(item.key) },
+            )
+        }
+
+        // 每道题都显示 header、question 和选项；旧快照没有问题时才回退整段正文
+        if (item.questions.isEmpty()) {
+            proseLines.forEachIndexed { lineIndex, line ->
+                val firstBlock = commandText.isBlank() && lineIndex == 0
+                Text {
+                    attr {
+                        text(line)
+                        fontSize(QUESTION_FONT)
+                        lineHeight(QUESTION_LINE_HEIGHT)
+                        color(palette.textPrimary)
+                        marginTop(if (firstBlock) META_ROW_TOP else PROSE_TOP)
+                    }
+                }
+            }
+        } else {
+            val hasDetailBlock = summaryText.isNotBlank() || commandText.isNotBlank() || item.detail.isNotBlank()
+            item.questions.forEachIndexed { questionIndex, question ->
+                val firstBlock = !hasDetailBlock && questionIndex == 0
+                val blockTop = if (firstBlock) META_ROW_TOP else PROSE_TOP
+                if (question.header.isNotBlank()) {
+                    Text {
+                        attr {
+                            text(question.header)
+                            fontSize(BusHomeTokens.fontSizeCaption)
+                            lineHeight(busHomePx(16f))
+                            fontWeightBold()
+                            color(palette.textSecondary)
+                            marginTop(blockTop)
+                        }
+                    }
+                }
+                if (question.question.isNotBlank()) {
+                    Text {
+                        attr {
+                            text(question.question)
+                            fontSize(QUESTION_FONT)
+                            lineHeight(QUESTION_LINE_HEIGHT)
+                            color(palette.textPrimary)
+                            marginTop(if (question.header.isBlank()) blockTop else QUESTION_HEADER_GAP)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 选项：非「点一下就发送」的卡片在这里勾选；任一题无选项时整卡只给直接回复提示
+        if (!quickSend) {
+            vif({ canAnswer() }) {
+                if (directReply) {
+                    Text {
+                        attr {
+                            text("请直接回复")
+                            fontSize(BusHomeTokens.fontSizeMeta)
+                            color(palette.textTertiary)
+                            marginTop(OPTION_ROW_TOP)
+                        }
+                    }
+                } else {
+                    item.questions.forEach { question ->
+                        View {
+                            attr {
+                                flexDirectionRow()
+                                alignItemsCenter()
+                                flexWrap(FlexWrap.WRAP)
+                                marginTop(OPTION_ROW_TOP)
+                            }
+                            question.options.forEach { option ->
+                                BusApprovalOptionChip(
+                                    label = option.first,
+                                    description = option.second,
+                                    multiSelect = question.multiSelect,
+                                    selected = {
+                                        option.first in busApprovalNormalizeLabels(
+                                            question,
+                                            selection()[busApprovalSelectionKey(item.key, question.id)].orEmpty(),
+                                        )
+                                    },
+                                    palette = palette,
+                                    onClick = { onToggleOption(item, question, option.first) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 终态只留标题状态；提交中仍显示按钮转圈，但不能重复点击
+        vif({ !terminal() }) {
+            when {
+                !item.replyOnly -> View {
+                    attr {
+                        flexDirectionRow()
+                        alignItemsCenter()
+                        marginTop(ACTION_ROW_TOP)
+                    }
+                    View { attr { flex(1f) } }
+                    BusApprovalButton(
+                        label = busApprovalSecondaryLabel(false),
+                        variant = BusApprovalButtonVariant.SECONDARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = { busyKey() == item.key },
+                    ) {
+                        // 协议规定 answers 只和 allow 一起出现，拒绝时不带任何勾选
+                        onAnswer(item, false, emptyMap())
+                    }
+                    BusApprovalButton(
+                        label = busApprovalPrimaryLabel(item),
+                        variant = BusApprovalButtonVariant.PRIMARY,
+                        palette = palette,
+                        enabled = {
+                            canAnswer() && (
+                                item.questions.all { it.options.isEmpty() } ||
+                                    busApprovalHasSelection(item, selection())
+                                )
+                        },
+                        busy = { busyKey() == item.key },
+                    ) {
+                        onAnswer(item, true, busApprovalAnswers(item, selection()))
+                    }
+                }
+
+                directReply -> View {
+                    attr {
+                        flexDirectionRow()
+                        alignItemsCenter()
+                        justifyContentFlexEnd()
+                        marginTop(ACTION_ROW_TOP)
+                    }
+                    BusApprovalButton(
+                        label = busApprovalSecondaryLabel(true),
+                        variant = BusApprovalButtonVariant.SECONDARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = { busyKey() == item.key },
+                    ) {
+                        onAnswer(item, false, emptyMap())
+                    }
+                    BusApprovalButton(
+                        label = "回复…",
+                        variant = BusApprovalButtonVariant.PRIMARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = { busyKey() == item.key },
+                    ) {
+                        onOpenTask(item)
+                    }
+                }
+
+                quickSend -> View {
+                    attr {
+                        flexDirectionRow()
+                        alignItemsCenter()
+                        flexWrap(FlexWrap.WRAP)
+                        marginTop(ACTION_ROW_TOP)
+                    }
+                    item.questions.singleOrNull()?.options?.forEach { option ->
+                        BusApprovalButton(
+                            label = option.first,
+                            variant = BusApprovalButtonVariant.SECONDARY,
+                            horizontalPadding = OPTION_BUTTON_SIDE,
+                            palette = palette,
+                            enabled = { canAnswer() },
+                            busy = { busyKey() == item.key },
+                        ) {
+                            onAnswer(item, true, mapOf(item.questions.single().id to listOf(option.first)))
+                        }
+                    }
+                    BusApprovalButton(
+                        label = busApprovalSecondaryLabel(true),
+                        variant = BusApprovalButtonVariant.SECONDARY,
+                        horizontalPadding = OPTION_BUTTON_SIDE,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = { busyKey() == item.key },
+                    ) {
+                        onAnswer(item, false, emptyMap())
+                    }
+                    BusApprovalButton(
+                        label = "自定义回复…",
+                        variant = BusApprovalButtonVariant.DASHED,
+                        horizontalPadding = OPTION_BUTTON_SIDE,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = { busyKey() == item.key },
+                    ) {
+                        onOpenTask(item)
+                    }
+                }
+
+                item.questions.isNotEmpty() -> View {
+                    attr {
+                        flexDirectionRow()
+                        alignItemsCenter()
+                        flexWrap(FlexWrap.WRAP)
+                        marginTop(ACTION_ROW_TOP)
+                    }
+                    View { attr { flex(1f) } }
+                    BusApprovalButton(
+                        label = busApprovalSecondaryLabel(true),
+                        variant = BusApprovalButtonVariant.SECONDARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = { busyKey() == item.key },
+                    ) {
+                        onAnswer(item, false, emptyMap())
+                    }
+                    BusApprovalButton(
+                        label = busApprovalPrimaryLabel(item),
+                        variant = BusApprovalButtonVariant.PRIMARY,
+                        palette = palette,
+                        enabled = {
+                            canAnswer() && (
+                                item.questions.all { it.options.isEmpty() } ||
+                                    busApprovalHasSelection(item, selection())
+                                )
+                        },
+                        busy = { busyKey() == item.key },
+                    ) {
+                        onAnswer(item, true, busApprovalAnswers(item, selection()))
+                    }
+                    BusApprovalButton(
+                        label = "自定义回复…",
+                        variant = BusApprovalButtonVariant.DASHED,
+                        horizontalPadding = OPTION_BUTTON_SIDE,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = { busyKey() == item.key },
+                    ) {
+                        onOpenTask(item)
+                    }
+                }
+
+                else -> View {
+                    attr {
+                        flexDirectionRow()
+                        alignItemsCenter()
+                        justifyContentFlexEnd()
+                        marginTop(ACTION_ROW_TOP)
+                    }
+                    BusApprovalButton(
+                        label = "回复…",
+                        variant = BusApprovalButtonVariant.PRIMARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = { busyKey() == item.key },
+                    ) {
+                        onOpenTask(item)
+                    }
+                    BusApprovalButton(
+                        label = busApprovalSecondaryLabel(true),
+                        variant = BusApprovalButtonVariant.SECONDARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = { busyKey() == item.key },
+                    ) {
+                        onAnswer(item, false, emptyMap())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 详情默认三行预览；展开后固定高度滚动，避免长 diff 把整张卡撑出屏幕 */
+private fun ViewContainer<*, *>.BusApprovalDetailBlock(
+    detailText: String,
+    monospace: Boolean,
+    expanded: () -> Boolean,
+    palette: BusHomePalette,
+    onToggle: () -> Unit,
+) {
+    View {
+        attr {
+            marginTop(COMMAND_BLOCK_TOP)
+            borderRadius(COMMAND_BLOCK_RADIUS)
+            backgroundColor(BusHomeTokens.field)
+            paddingLeft(COMMAND_BLOCK_SIDE)
+            paddingRight(COMMAND_BLOCK_SIDE)
+            paddingTop(COMMAND_BLOCK_VERTICAL)
+            paddingBottom(COMMAND_BLOCK_VERTICAL)
+        }
+        vif({ !expanded() }) {
+            Text {
+                attr {
+                    text(detailText)
+                    fontSize(BusHomeTokens.fontSizeMeta)
+                    lineHeight(COMMAND_LINE_HEIGHT)
+                    if (monospace) fontFamily("monospace")
+                    color(palette.textPrimary)
+                    lines(3)
+                    textOverFlowTail()
+                }
+            }
+        }
+        vif({ expanded() }) {
+            Scroller {
+                attr {
+                    height(DETAIL_SCROLL_HEIGHT)
+                    showScrollerIndicator(false)
+                    nestedScroll(KRNestedScrollMode.SELF_FIRST, KRNestedScrollMode.SELF_FIRST)
                 }
                 Text {
                     attr {
-                        text(commandText)
+                        text(detailText)
                         fontSize(BusHomeTokens.fontSizeMeta)
                         lineHeight(COMMAND_LINE_HEIGHT)
-                        fontFamily("monospace")
+                        if (monospace) fontFamily("monospace")
                         color(palette.textPrimary)
                     }
                 }
             }
         }
-
-        // 问题正文（14/20）
-        proseLines.forEachIndexed { lineIndex, line ->
-            val firstBlock = commandText.isBlank() && lineIndex == 0
-            Text {
-                attr {
-                    text(line)
-                    fontSize(QUESTION_FONT)
-                    lineHeight(QUESTION_LINE_HEIGHT)
-                    color(palette.textPrimary)
-                    marginTop(if (firstBlock) META_ROW_TOP else PROSE_TOP)
-                }
+        Text {
+            attr {
+                text(if (expanded()) "收起详情" else "展开详情")
+                fontSize(BusHomeTokens.fontSizeCaption)
+                fontWeightMedium()
+                color(palette.textSecondary)
+                marginTop(DETAIL_TOGGLE_TOP)
             }
-        }
-
-        // 选项：非「点一下就发送」的卡片在这里勾选
-        if (!quickSend) {
-            item.questions.forEach { question ->
-                View {
-                    attr {
-                        flexDirectionRow()
-                        alignItemsCenter()
-                        flexWrap(FlexWrap.WRAP)
-                        marginTop(OPTION_ROW_TOP)
-                    }
-                    question.options.forEach { option ->
-                        BusApprovalOptionChip(
-                            label = option.first,
-                            description = option.second,
-                            multiSelect = question.multiSelect,
-                            selected = {
-                                option.first in busApprovalNormalizeLabels(
-                                    question,
-                                    selection()[busApprovalSelectionKey(item.key, question.id)].orEmpty(),
-                                )
-                            },
-                            palette = palette,
-                            onClick = { onToggleOption(item, question, option.first) },
-                        )
-                    }
-                }
-            }
-        }
-
-        // 操作行
-        when {
-            !item.replyOnly -> View {
-                attr {
-                    flexDirectionRow()
-                    alignItemsCenter()
-                    marginTop(ACTION_ROW_TOP)
-                }
-                View { attr { flex(1f) } }
-                BusApprovalButton(
-                    label = "拒绝",
-                    variant = BusApprovalButtonVariant.SECONDARY,
-                    palette = palette,
-                    enabled = { answered()[item.key] == null },
-                    busy = { busyKey() == item.key },
-                ) {
-                    // 协议规定 answers 只和 allow 一起出现，拒绝时不带任何勾选
-                    onAnswer(item, false, emptyMap())
-                }
-                BusApprovalButton(
-                    label = busApprovalPrimaryLabel(item),
-                    variant = BusApprovalButtonVariant.PRIMARY,
-                    palette = palette,
-                    enabled = { answered()[item.key] == null },
-                    busy = { busyKey() == item.key },
-                ) {
-                    onAnswer(item, true, busApprovalAnswers(item, selection()))
-                }
-            }
-
-            quickSend -> View {
-                attr {
-                    flexDirectionRow()
-                    alignItemsCenter()
-                    flexWrap(FlexWrap.WRAP)
-                    marginTop(ACTION_ROW_TOP)
-                }
-                item.questions.singleOrNull()?.options?.forEach { option ->
-                    BusApprovalButton(
-                        label = option.first,
-                        variant = BusApprovalButtonVariant.SECONDARY,
-                        horizontalPadding = OPTION_BUTTON_SIDE,
-                        palette = palette,
-                        enabled = { answered()[item.key] == null },
-                        busy = { busyKey() == item.key },
-                    ) {
-                        // 单选问题的一个选项就是一条完整回答，点一下即发送（HTML 的 relay.log）
-                        onAnswer(item, true, mapOf(item.questions.single().id to listOf(option.first)))
-                    }
-                }
-                BusApprovalButton(
-                    label = "自定义回复…",
-                    variant = BusApprovalButtonVariant.DASHED,
-                    horizontalPadding = OPTION_BUTTON_SIDE,
-                    palette = palette,
-                    enabled = { answered()[item.key] == null },
-                    busy = { busyKey() == item.key },
-                ) {
-                    onOpenTask(item)
-                }
-            }
-
-            item.questions.isNotEmpty() -> View {
-                attr {
-                    flexDirectionRow()
-                    alignItemsCenter()
-                    marginTop(ACTION_ROW_TOP)
-                }
-                View { attr { flex(1f) } }
-                BusApprovalButton(
-                    label = busApprovalPrimaryLabel(item),
-                    variant = BusApprovalButtonVariant.PRIMARY,
-                    palette = palette,
-                    enabled = {
-                        answered()[item.key] == null &&
-                            busApprovalHasSelection(item, selection())
-                    },
-                    busy = { busyKey() == item.key },
-                ) {
-                    onAnswer(item, true, busApprovalAnswers(item, selection()))
-                }
-                BusApprovalButton(
-                    label = "自定义回复…",
-                    variant = BusApprovalButtonVariant.DASHED,
-                    horizontalPadding = OPTION_BUTTON_SIDE,
-                    palette = palette,
-                    enabled = { answered()[item.key] == null },
-                    busy = { busyKey() == item.key },
-                ) {
-                    onOpenTask(item)
-                }
-            }
-
-            else -> View {
-                attr {
-                    flexDirectionRow()
-                    alignItemsCenter()
-                    justifyContentFlexEnd()
-                    marginTop(ACTION_ROW_TOP)
-                }
-                BusApprovalButton(
-                    label = "回复…",
-                    variant = BusApprovalButtonVariant.SECONDARY,
-                    palette = palette,
-                    enabled = { answered()[item.key] == null },
-                    busy = { busyKey() == item.key },
-                ) {
-                    // 没问题可点 = 要自己组织语言，交给会话页输入框
-                    onOpenTask(item)
-                }
-            }
+            event { click { onToggle() } }
         }
     }
 }
@@ -488,6 +688,7 @@ private fun ViewContainer<*, *>.BusApprovalFilterChip(
     items: List<BusApprovalItem>,
     filter: String,
     answered: () -> BusApprovalAnswered,
+    phases: () -> Map<String, BusApprovalRequestState>,
     palette: BusHomePalette,
     onClick: () -> Unit,
 ) {
@@ -507,7 +708,7 @@ private fun ViewContainer<*, *>.BusApprovalFilterChip(
         Text {
             attr {
                 text(
-                    busApprovalFilterTabs(items, answered())
+                    busApprovalFilterTabs(items, answered(), phases())
                         .firstOrNull { it.id == tabId }
                         .let { "${it?.label.orEmpty()} ${it?.count ?: 0}" }
                         .trim(),
@@ -799,10 +1000,13 @@ private const val COMMAND_BLOCK_RADIUS = 8f
 private const val COMMAND_BLOCK_SIDE = 12f
 private const val COMMAND_BLOCK_VERTICAL = 9f
 private const val COMMAND_LINE_HEIGHT = 18f
+private const val DETAIL_SCROLL_HEIGHT = 144f
+private const val DETAIL_TOGGLE_TOP = 6f
 
 /** 问题正文 14/20 */
 private const val QUESTION_FONT = 14f
 private const val QUESTION_LINE_HEIGHT = 20f
+private const val QUESTION_HEADER_GAP = 3f
 private const val PROSE_TOP = 8f
 
 /** 选项行与操作行 */

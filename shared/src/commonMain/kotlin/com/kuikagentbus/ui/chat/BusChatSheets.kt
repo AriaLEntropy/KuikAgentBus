@@ -130,6 +130,7 @@ internal fun ViewContainer<*, *>.BusChatSheetHost(
     agentKey: String,
     onClose: () -> Unit,
     showImagePicker: Boolean,
+    showFilePicker: Boolean,
     onPickCamera: () -> Unit,
     onPickGallery: () -> Unit,
     onPickFile: () -> Unit,
@@ -238,10 +239,12 @@ internal fun ViewContainer<*, *>.BusChatSheetHost(
                     }
                     when (kind) {
                         BusChatSheetKind.ATTACH -> {
-                            if (showImagePicker) {
+                            if (showImagePicker || showFilePicker) {
                                 BusChatAttachTiles(
                                     palette = palette,
                                     width = bodyWidth,
+                                    showImagePicker = showImagePicker,
+                                    showFilePicker = showFilePicker,
                                     onPickCamera = onPickCamera,
                                     onPickGallery = onPickGallery,
                                     onPickFile = onPickFile,
@@ -410,10 +413,12 @@ private fun busChatSheetTitle(
 
 // ---------- 附件 ----------
 
-/** 拍照 / 照片 / 文件：三块等宽 tile，间距 10；文件按普通附件交给 Agent 读 */
+/** 拍照 / 照片 / 文件按能力显示；直接回复提问时只隐藏图片，保留文件入口 */
 private fun ViewContainer<*, *>.BusChatAttachTiles(
     palette: BusChatPalette,
     width: Float,
+    showImagePicker: Boolean,
+    showFilePicker: Boolean,
     onPickCamera: () -> Unit,
     onPickGallery: () -> Unit,
     onPickFile: () -> Unit,
@@ -423,9 +428,19 @@ private fun ViewContainer<*, *>.BusChatAttachTiles(
             width(width)
             flexDirectionRow()
         }
-        BusChatTile("camera.svg", "拍照", palette, 0f, onPickCamera)
-        BusChatTile("gallery.svg", "照片", palette, SHEET_TILE_GAP, onPickGallery)
-        BusChatTile("file.svg", "文件", palette, SHEET_TILE_GAP, onPickFile)
+        if (showImagePicker) {
+            BusChatTile("camera.svg", "拍照", palette, 0f, onPickCamera)
+            BusChatTile("gallery.svg", "照片", palette, SHEET_TILE_GAP, onPickGallery)
+        }
+        if (showFilePicker) {
+            BusChatTile(
+                "file.svg",
+                "文件",
+                palette,
+                if (showImagePicker) SHEET_TILE_GAP else 0f,
+                onPickFile,
+            )
+        }
     }
 }
 

@@ -3,7 +3,21 @@ package com.kuikagentbus.ui.chat
 import com.kuikagentbus.data.message.DshMessageAttachment
 import com.kuikagentbus.data.message.DshMessageFileRef
 import com.kuikagentbus.data.message.DshMessageRole
+import com.kuikagentbus.ui.home.BusApprovalItem
+import com.kuikagentbus.ui.home.BusApprovalPhase
 import com.kuikagentbus.ui.home.BusApprovalQuestion
+import com.kuikagentbus.ui.home.busApprovalAnswers
+import com.kuikagentbus.ui.home.busApprovalCanAnswer
+import com.kuikagentbus.ui.home.busApprovalCommandText
+import com.kuikagentbus.ui.home.busApprovalHasSelection
+import com.kuikagentbus.ui.home.busApprovalNormalizeLabels
+import com.kuikagentbus.ui.home.busApprovalPhaseLabel
+import com.kuikagentbus.ui.home.busApprovalQuickSend
+import com.kuikagentbus.ui.home.busApprovalRequiresDirectReply
+import com.kuikagentbus.ui.home.busApprovalSecondaryLabel
+import com.kuikagentbus.ui.home.busApprovalSelectionKey
+import com.kuikagentbus.ui.home.busApprovalSummaryText
+import com.kuikagentbus.ui.message.DshLoadingSpinner
 import com.kuikagentbus.ui.rendering.DshMarkdown
 import com.tencent.kuikly.core.base.Border
 import com.tencent.kuikly.core.layout.FlexWrap
@@ -14,7 +28,9 @@ import com.tencent.kuikly.core.base.ViewContainer
 import com.tencent.kuikly.core.base.attr.ImageUri
 import com.tencent.kuikly.core.directives.vif
 import com.tencent.kuikly.core.views.Image
+import com.tencent.kuikly.core.views.KRNestedScrollMode
 import com.tencent.kuikly.core.views.RichText
+import com.tencent.kuikly.core.views.Scroller
 import com.tencent.kuikly.core.views.Span
 import com.tencent.kuikly.core.views.Text
 import com.tencent.kuikly.core.views.View
@@ -128,6 +144,49 @@ internal fun ViewContainer<*, *>.BusChatHint(palette: BusChatPalette, text: Stri
     }
 }
 
+/** 记录提示：离线只说缓存来源，在线超时才给就地重试入口 */
+internal fun ViewContainer<*, *>.BusChatHistoryStale(
+    palette: BusChatPalette,
+    offline: Boolean = false,
+    onRetry: () -> Unit,
+) {
+    View {
+        attr {
+            alignSelfCenter()
+            flexDirectionRow()
+            alignItemsCenter()
+            backgroundColor(palette.field)
+            border(Border(1f, BorderStyle.SOLID, palette.line))
+            borderRadius(busChatPx(999f))
+            paddingLeft(busChatPx(10f))
+            paddingRight(busChatPx(10f))
+            paddingTop(busChatPx(5f))
+            paddingBottom(busChatPx(5f))
+            marginTop(busChatPx(7f))
+            marginBottom(busChatPx(7f))
+        }
+        Text {
+            attr {
+                text(if (offline) "电脑离线，显示的是上次的记录" else "记录未更新")
+                fontSize(busChatPx(11.5f))
+                color(palette.mut)
+            }
+        }
+        vif({ !offline }) {
+            Text {
+                attr {
+                    text("重试")
+                    fontSize(busChatPx(11.5f))
+                    fontWeightSemiBold()
+                    color(palette.deep)
+                    marginLeft(busChatPx(10f))
+                }
+                event { click { onRetry() } }
+            }
+        }
+    }
+}
+
 // ---------- 消息行 ----------
 
 /**
@@ -147,19 +206,28 @@ internal fun ViewContainer<*, *>.BusChatMessageRow(
     artifactState: (DshMessageAttachment) -> BusChatArtifactState,
     fileState: (DshMessageFileRef) -> BusChatFileState,
     onOpenFile: (DshMessageFileRef) -> Unit,
+    delivery: BusChatDeliveryMessage? = null,
+    onRetryDelivery: (String) -> Unit = {},
+    onDeleteDelivery: (String) -> Unit = {},
 ) {
     val width = contentWidth.coerceAtLeast(0f)
     when (row) {
-        is BusChatRow.ToolGroup -> BusChatToolGroupRow(row, palette, expanded, onToggleTools, onSelectStep)
+        is BusChatRow.ToolGroup -> BusChatToolGroupRow(row, palette, width, expanded, onToggleTools, onSelectStep)
         is BusChatRow.Message -> when (row.message.role) {
             DshMessageRole.USER -> BusChatUserBubble(
                 row.message.content,
                 busChatImageAttachments(row.message),
                 palette,
                 width,
+                row.message.fileRefs,
+                fileState,
+                onOpenFile,
                 artifactState,
+                delivery,
+                onRetryDelivery,
+                onDeleteDelivery,
             )
-            DshMessageRole.TOOL -> BusChatToolRow(row, palette, expanded, onToggleTools, onSelectStep)
+            DshMessageRole.TOOL -> BusChatToolRow(row, palette, width, expanded, onToggleTools, onSelectStep)
             else -> BusChatAssistantBody(
                 row.message.content,
                 palette,
@@ -184,80 +252,135 @@ private fun ViewContainer<*, *>.BusChatUserBubble(
     images: List<DshMessageAttachment>,
     palette: BusChatPalette,
     contentWidth: Float,
+    files: List<DshMessageFileRef>,
+    fileState: (DshMessageFileRef) -> BusChatFileState,
+    onOpenFile: (DshMessageFileRef) -> Unit,
     artifactState: (DshMessageAttachment) -> BusChatArtifactState,
+    delivery: BusChatDeliveryMessage?,
+    onRetryDelivery: (String) -> Unit,
+    onDeleteDelivery: (String) -> Unit,
 ) {
     val body = content.trim()
     val shown = images.take(BUS_CHAT_MAX_IMAGES)
     val textMaxWidth = contentWidth * BusChatTokens.bubbleMaxRatio - BusChatTokens.bubblePaddingH * 2f
+    val failed = delivery?.status == BusChatDeliveryStatus.Failed
     View {
         attr {
             alignSelfFlexEnd()
             maxWidth(contentWidth * BusChatTokens.bubbleMaxRatio)
             flexDirectionColumn()
-            borderRadius(
-                BorderRectRadius(
-                    BusChatTokens.bubbleRadius,
-                    BusChatTokens.bubbleRadius,
-                    BusChatTokens.bubbleRadius,
-                    BusChatTokens.bubbleTail,
-                ),
-            )
-            backgroundColor(palette.surface)
-            border(Border(1f, BorderStyle.SOLID, palette.surfaceBorder))
-            boxShadow(BoxShadow(0f, 8f, 22f, BusChatTokens.cardShadow))
-            paddingTop(BusChatTokens.bubblePaddingV)
-            paddingBottom(BusChatTokens.bubblePaddingV)
-            paddingLeft(BusChatTokens.bubblePaddingH)
-            paddingRight(BusChatTokens.bubblePaddingH)
         }
-        if (shown.isNotEmpty()) {
-            // 缩略图排在正文上方，一行排不下就换行；协议 FR-9.1 一条消息最多 4 张
-            View {
-                attr {
-                    flexDirectionRow()
-                    flexWrap(FlexWrap.WRAP)
-                    marginBottom(if (body.isEmpty()) 0f else busChatPx(6f))
-                }
-                shown.forEach { attachment ->
-                    BusChatImageTile(attachment, palette, artifactState(attachment))
-                }
+        View {
+            attr {
+                alignSelfFlexEnd()
+                flexDirectionColumn()
+                borderRadius(
+                    BorderRectRadius(
+                        BusChatTokens.bubbleRadius,
+                        BusChatTokens.bubbleRadius,
+                        BusChatTokens.bubbleRadius,
+                        BusChatTokens.bubbleTail,
+                    ),
+                )
+                backgroundColor(palette.surface)
+                border(Border(1f, BorderStyle.SOLID, if (failed) palette.bad else palette.surfaceBorder))
+                boxShadow(BoxShadow(0f, 8f, 22f, BusChatTokens.cardShadow))
+                paddingTop(BusChatTokens.bubblePaddingV)
+                paddingBottom(BusChatTokens.bubblePaddingV)
+                paddingLeft(BusChatTokens.bubblePaddingH)
+                paddingRight(BusChatTokens.bubblePaddingH)
             }
-            // 取回失败/离线时整条气泡挂一句提示：96 宽的块放不下「电脑离线，暂时无法加载」
-            val notice = busChatArtifactNotice(shown.map(artifactState))
-            if (notice.isNotBlank()) {
-                Text {
+            if (shown.isNotEmpty()) {
+                // 缩略图排在正文上方，一行排不下就换行；协议 FR-9.1 一条消息最多 4 张
+                View {
                     attr {
-                        text(notice)
-                        fontSize(busChatPx(12f))
-                        lineHeight(busChatPx(16f))
-                        color(palette.faint)
-                        maxWidth(textMaxWidth)
-                        lines(2)
+                        flexDirectionRow()
+                        flexWrap(FlexWrap.WRAP)
+                        marginBottom(if (body.isEmpty()) 0f else busChatPx(6f))
+                    }
+                    shown.forEach { attachment ->
+                        BusChatImageTile(attachment, palette, artifactState(attachment))
+                    }
+                }
+                // 取回失败/离线时整条气泡挂一句提示：96 宽的块放不下「电脑离线，暂时无法加载」
+                val notice = busChatArtifactNotice(shown.map(artifactState))
+                if (notice.isNotBlank()) {
+                    Text {
+                        attr {
+                            text(notice)
+                            fontSize(busChatPx(12f))
+                            lineHeight(busChatPx(16f))
+                            color(palette.faint)
+                            maxWidth(textMaxWidth)
+                            lines(2)
+                        }
                     }
                 }
             }
-        }
-        if (body.isNotEmpty()) {
-            Text {
-                attr {
-                    text(body)
-                    fontSize(BusChatTokens.bodySize)
-                    lineHeight(BusChatTokens.bodyLine)
-                    color(palette.ink)
-                    // 气泡只给了 maxWidth，Text 还要自己知道上限才会折行
-                    maxWidth(textMaxWidth)
-                    lines(Int.MAX_VALUE)
+            if (body.isNotEmpty()) {
+                // FR-6.2：用户正文与助手共用 DshMarkdown，代码块也走同一套滚动与复制
+                DshMarkdown {
+                    attr {
+                        // 正文按内容收缩，只有代码围栏需要最大视口，避免整棵 Markdown 撑满气泡
+                        this.contentWidth = 0f
+                        this.codeBlockMaxWidth = textMaxWidth
+                        typography = BusChatTokens.typography
+                        this.content = body
+                        this.streaming = false
+                        this.darkMode = palette.isDark
+                    }
+                }
+            } else if (images.isEmpty() && files.isEmpty()) {
+                // 空正文且附件还没解析出来：FR-6.3 的「图片」占位
+                // 同一条消息后来带上 attachments 时整条被新的 taskMessages 覆盖，
+                // 这里走上面那条分支，原位换成缩略图，不新增一行
+                Text {
+                    attr {
+                        text(BUS_CHAT_IMAGE_PLACEHOLDER)
+                        fontSize(busChatPx(14f))
+                        color(palette.faint)
+                    }
                 }
             }
-        } else if (images.isEmpty()) {
-            // 空正文且附件还没解析出来：FR-6.3 的「图片」占位。
-            // 同一条消息后来带上 attachments 时整条被新的 taskMessages 覆盖，
-            // 这里走上面那条分支，原位换成缩略图，不新增一行
-            Text {
+            if (files.isNotEmpty()) {
+                BusChatFileCards(files, palette, fileState, onOpenFile, textMaxWidth)
+            }
+        }
+        vif({ delivery?.status != null && delivery.status != BusChatDeliveryStatus.Sent }) {
+            View {
                 attr {
-                    text(BUS_CHAT_IMAGE_PLACEHOLDER)
-                    fontSize(busChatPx(14f))
-                    color(palette.faint)
+                    alignSelfFlexEnd()
+                    flexDirectionRow()
+                    alignItemsCenter()
+                    marginTop(busChatPx(4f))
+                }
+                Text {
+                    attr {
+                        text(if (failed) "发送失败" else "发送中…")
+                        fontSize(busChatPx(11f))
+                        color(if (failed) palette.bad else palette.mut)
+                    }
+                }
+                vif({ failed }) {
+                    Text {
+                        attr {
+                            text("重发")
+                            fontSize(busChatPx(11.5f))
+                            fontWeightSemiBold()
+                            color(palette.deep)
+                            marginLeft(busChatPx(10f))
+                        }
+                        event { click { delivery?.message?.id?.let(onRetryDelivery) } }
+                    }
+                    Text {
+                        attr {
+                            text("删除")
+                            fontSize(busChatPx(11.5f))
+                            color(palette.mut)
+                            marginLeft(busChatPx(10f))
+                        }
+                        event { click { delivery?.message?.id?.let(onDeleteDelivery) } }
+                    }
                 }
             }
         }
@@ -354,16 +477,26 @@ private fun ViewContainer<*, *>.BusChatAssistantBody(
             }
         }
         if (files.isNotEmpty()) {
-            // FR-6.2：files 显示为文件卡片（名字、大小），点击的行为在 FR-9.4
-            View {
-                attr {
-                    flexDirectionColumn()
-                    marginTop(busChatPx(8f))
-                }
-                files.forEach { file ->
-                    BusChatFileCard(file, palette, fileState(file), contentWidth) { onOpenFile(file) }
-                }
-            }
+            BusChatFileCards(files, palette, fileState, onOpenFile, contentWidth)
+        }
+    }
+}
+
+/** FR-6.2：消息里的文件统一显示为名字、大小卡片，点击行为交给 FR-9.4 回调 */
+private fun ViewContainer<*, *>.BusChatFileCards(
+    files: List<DshMessageFileRef>,
+    palette: BusChatPalette,
+    fileState: (DshMessageFileRef) -> BusChatFileState,
+    onOpenFile: (DshMessageFileRef) -> Unit,
+    cardWidth: Float,
+) {
+    View {
+        attr {
+            flexDirectionColumn()
+            marginTop(busChatPx(8f))
+        }
+        files.forEach { file ->
+            BusChatFileCard(file, palette, fileState(file), cardWidth) { onOpenFile(file) }
         }
     }
 }
@@ -584,6 +717,7 @@ private fun ViewContainer<*, *>.BusChatBlockView(
 private fun ViewContainer<*, *>.BusChatToolRow(
     row: BusChatRow.Message,
     palette: BusChatPalette,
+    width: Float,
     expanded: () -> Boolean,
     onToggleTools: () -> Unit,
     onSelectStep: (Int) -> Unit,
@@ -595,39 +729,39 @@ private fun ViewContainer<*, *>.BusChatToolRow(
             attr {
                 flexDirectionRow()
                 alignItemsCenter()
-                alignSelfStretch()
+                width(width)
             }
             event { click { onToggleTools() } }
-        Text {
-            attr {
-                text(busChatToolLabel(message))
-                fontSize(BusChatTokens.toolTitle)
-                fontWeightSemiBold()
-                color(palette.ink2)
+            Text {
+                attr {
+                    text(busChatToolLabel(message))
+                    fontSize(BusChatTokens.toolTitle)
+                    fontWeightSemiBold()
+                    color(palette.ink2)
+                }
             }
-        }
-        Text {
-            attr {
-                text(busChatToolLine(message))
-                fontSize(BusChatTokens.toolSummary)
-                fontWeightNormal()
-                color(palette.mut)
-                // 摘要吃掉剩余宽度，箭头才被顶到最右
-                flex(1f)
-                lines(1)
-                textOverFlowTail()
-                marginLeft(busChatPx(8f))
+            Text {
+                attr {
+                    text(busChatToolLine(message))
+                    fontSize(BusChatTokens.toolSummary)
+                    fontWeightNormal()
+                    color(palette.mut)
+                    // 摘要吃掉剩余宽度，箭头才被顶到最右
+                    flex(1f)
+                    lines(1)
+                    textOverFlowTail()
+                    marginLeft(busChatPx(8f))
+                }
             }
-        }
-        Image {
-            attr {
-                // 与工具组同一套：收起指右、展开指下
-                src(ImageUri.commonAssets(if (expanded()) "chevron-down.svg" else "chevron-right.svg"))
-                size(busChatPx(14f), busChatPx(14f))
-                tintColor(palette.faint)
-                marginLeft(busChatPx(8f))
+            Image {
+                attr {
+                    // 与工具组同一套：收起指右、展开指下
+                    src(ImageUri.commonAssets(if (expanded()) "chevron-down.svg" else "chevron-right.svg"))
+                    size(busChatPx(14f), busChatPx(14f))
+                    tintColor(palette.faint)
+                    marginLeft(busChatPx(8f))
+                }
             }
-        }
         }
         vif({ expanded() }) {
             BusChatInlineSteps(busChatSteps(listOf(message)), palette, onSelectStep)
@@ -645,6 +779,7 @@ private fun ViewContainer<*, *>.BusChatToolRow(
 private fun ViewContainer<*, *>.BusChatToolGroupRow(
     row: BusChatRow.ToolGroup,
     palette: BusChatPalette,
+    width: Float,
     expanded: () -> Boolean,
     onToggleTools: () -> Unit,
     onSelectStep: (Int) -> Unit,
@@ -655,41 +790,41 @@ private fun ViewContainer<*, *>.BusChatToolGroupRow(
             attr {
                 flexDirectionRow()
                 alignItemsCenter()
-                alignSelfStretch()
+                width(width)
             }
             event { click { onToggleTools() } }
-        val parts = busChatToolSummaryParts(row.tools)
-        Text {
-            attr {
-                text(busChatToolSummaryHead(parts.head, expanded()))
-                fontSize(BusChatTokens.toolTitle)
-                fontWeightSemiBold()
-                color(palette.ink2)
-                lines(1)
-            }
-        }
-        if (parts.tail.isNotBlank()) {
+            val parts = busChatToolSummaryParts(row.tools)
             Text {
                 attr {
-                    text(parts.tail)
-                    fontSize(BusChatTokens.toolSummary)
-                    fontWeightNormal()
-                    color(palette.mut)
+                    text(busChatToolSummaryHead(parts.head, expanded()))
+                    fontSize(BusChatTokens.toolTitle)
+                    fontWeightSemiBold()
+                    color(palette.ink2)
                     lines(1)
-                    textOverFlowTail()
                 }
             }
-        }
-        View { attr { flex(1f) } }
-        Image {
-            attr {
-                // 收起态指右、展开态指下；不再靠 down 翻 180 变成朝上
-                src(ImageUri.commonAssets(if (expanded()) "chevron-down.svg" else "chevron-right.svg"))
-                size(busChatPx(14f), busChatPx(14f))
-                tintColor(palette.faint)
-                marginLeft(busChatPx(8f))
+            if (parts.tail.isNotBlank()) {
+                Text {
+                    attr {
+                        text(parts.tail)
+                        fontSize(BusChatTokens.toolSummary)
+                        fontWeightNormal()
+                        color(palette.mut)
+                        lines(1)
+                        textOverFlowTail()
+                    }
+                }
             }
-        }
+            View { attr { flex(1f) } }
+            Image {
+                attr {
+                    // 收起态指右、展开态指下；不再靠 down 翻 180 变成朝上
+                    src(ImageUri.commonAssets(if (expanded()) "chevron-down.svg" else "chevron-right.svg"))
+                    size(busChatPx(14f), busChatPx(14f))
+                    tintColor(palette.faint)
+                    marginLeft(busChatPx(8f))
+                }
+            }
         }
         vif({ expanded() }) {
             BusChatInlineSteps(busChatSteps(row.tools), palette, onSelectStep)
@@ -798,23 +933,40 @@ internal fun ViewContainer<*, *>.BusChatStreamingLine(palette: BusChatPalette, l
 // ---------- 审批卡 ----------
 
 /**
- * 审批卡：白玻璃 r16，头部图标井 + 琥珀点标题，中间是 diff/命令井，底部两个按钮
+ * 审批卡与首页共用选项、提交门槛和终态状态机
  *
- * [busy] 为真时整卡压到 .6 并停止响应点击，避免一脚油门连发两次批准；
- * 失败信息放在卡片最下方，用 11 号红字，不弹窗也不换行成块
+ * [busy] 为真时整卡压暗并停止响应点击；失败信息放在卡片最下方
  */
 internal fun ViewContainer<*, *>.BusChatApprovalCard(
     palette: BusChatPalette,
+    taskId: String,
     request: BusChatPendingRequest,
+    phase: () -> BusApprovalPhase,
+    decision: () -> Boolean?,
+    selection: () -> Map<String, List<String>>,
+    expanded: () -> Boolean,
     busy: () -> Boolean,
     error: () -> String,
-    questions: List<BusApprovalQuestion> = emptyList(),
-    selection: Map<String, List<String>> = emptyMap(),
-    onToggleOption: (String, String) -> Unit = { _, _ -> },
-    onApprove: () -> Unit,
-    onDeny: () -> Unit,
+    onToggleOption: (String, String) -> Unit,
+    onAnswer: (Boolean, Map<String, List<String>>) -> Unit,
+    onCustomReply: () -> Unit,
+    onToggleDetail: () -> Unit,
 ) {
-    val codeLines = busChatApprovalCodeLines(request.detail)
+    val item = busChatApprovalItem(taskId, request)
+    val quickSend = busApprovalQuickSend(item)
+    val directReply = busApprovalRequiresDirectReply(item)
+    val commandText = busApprovalCommandText(item)
+    val summaryText = busApprovalSummaryText(item)
+    val detailText = if (item.replyOnly) request.detail else commandText
+    val canAnswer = { busApprovalCanAnswer(phase()) && decision() == null }
+    val terminal = {
+        decision() != null || phase() in listOf(
+            BusApprovalPhase.Answered,
+            BusApprovalPhase.DesktopHandled,
+            BusApprovalPhase.Invalid,
+        )
+    }
+    val titleSuffix = { busApprovalPhaseLabel(phase(), decision(), item.replyOnly) }
     View {
         attr {
             alignSelfStretch()
@@ -825,12 +977,10 @@ internal fun ViewContainer<*, *>.BusChatApprovalCard(
             paddingTop(BusChatTokens.approvalPadding)
             paddingLeft(BusChatTokens.approvalPadding)
             paddingRight(BusChatTokens.approvalPadding)
-            // 设计稿 `padding:12px 12px 10px`：底部比上面少 2，按钮行不显得空
             paddingBottom(busChatPx(10f))
             boxShadow(BoxShadow(0f, 14f, 34f, BusChatTokens.cardShadow))
-            opacity(if (busy()) 0.6f else 1f)
+            opacity(if (busy()) 0.6f else if (terminal()) 0.78f else 1f)
         }
-        // 头部：28 圆图标井 + 琥珀点 + 单行标题
         View {
             attr {
                 flexDirectionRow()
@@ -869,7 +1019,8 @@ internal fun ViewContainer<*, *>.BusChatApprovalCard(
                 }
                 Text {
                     attr {
-                        text(busChatApprovalTitle(request.kind, request.summary))
+                        val suffix = titleSuffix()
+                        text(if (suffix.isBlank()) item.title else "${item.title}（$suffix）")
                         fontSize(busChatPx(13.5f))
                         fontWeightSemiBold()
                         lineHeight(busChatPx(18f))
@@ -881,73 +1032,98 @@ internal fun ViewContainer<*, *>.BusChatApprovalCard(
                 }
             }
         }
-        // 每一行细节一个灰井，最多两行（busChatApprovalCodeLines 已截断），单行省略
-        codeLines.forEach { line ->
-            View {
+        if (summaryText.isNotBlank()) {
+            Text {
                 attr {
-                    backgroundColor(palette.field)
-                    borderRadius(BusChatTokens.codeRadius)
-                    paddingTop(busChatPx(8f))
-                    paddingBottom(busChatPx(8f))
-                    paddingLeft(busChatPx(10f))
-                    paddingRight(busChatPx(10f))
-                    marginTop(busChatPx(9f))
-                }
-                Text {
-                    attr {
-                        text(line)
-                        fontSize(BusChatTokens.codeSize)
-                        lineHeight(BusChatTokens.codeSize * 1.6f)
-                        color(palette.deep)
-                        lines(1)
-                        textOverFlowTail()
-                    }
+                    text(summaryText)
+                    fontSize(busChatPx(12.5f))
+                    lineHeight(busChatPx(20f))
+                    color(palette.ink)
+                    marginTop(busChatPx(10f))
+                    lines(Int.MAX_VALUE)
                 }
             }
         }
-        if (questions.isNotEmpty()) {
-            questions.forEach { question ->
+        if (detailText.isNotBlank()) {
+            BusChatApprovalDetail(
+                detailText = detailText,
+                monospace = !item.replyOnly,
+                expanded = expanded,
+                palette = palette,
+                onToggle = onToggleDetail,
+            )
+        }
+        vif({ canAnswer() }) {
+            if (directReply) {
+                Text {
+                    attr {
+                        text("请直接回复")
+                        fontSize(busChatPx(11.5f))
+                        color(palette.mut)
+                        marginTop(busChatPx(5f))
+                    }
+                }
+            }
+            item.questions.forEach { question ->
+                if (question.header.isNotBlank()) {
+                    Text {
+                        attr {
+                            text(question.header)
+                            fontSize(busChatPx(11.5f))
+                            fontWeightSemiBold()
+                            color(palette.mut)
+                            marginTop(busChatPx(10f))
+                            lines(Int.MAX_VALUE)
+                        }
+                    }
+                }
                 Text {
                     attr {
                         text(question.question)
                         fontSize(busChatPx(12.5f))
                         fontWeightSemiBold()
                         color(palette.ink)
-                        marginTop(busChatPx(10f))
+                        marginTop(busChatPx(if (question.header.isBlank()) 10f else 4f))
                         lines(Int.MAX_VALUE)
                     }
                 }
-                View {
-                    attr {
-                        flexDirectionRow()
-                        flexWrap(com.tencent.kuikly.core.layout.FlexWrap.WRAP)
-                        marginTop(busChatPx(6f))
-                    }
-                    val selected = selection[question.id].orEmpty()
-                    question.options.forEach { (label, _) ->
-                        val on = label in selected
-                        View {
-                            attr {
-                                padding(busChatPx(5f), busChatPx(10f), busChatPx(5f), busChatPx(10f))
-                                marginRight(busChatPx(6f))
-                                marginBottom(busChatPx(6f))
-                                borderRadius(busChatPx(999f))
-                                backgroundColor(if (on) palette.solid else palette.surface)
-                                border(
-                                    Border(
-                                        1f,
-                                        BorderStyle.SOLID,
-                                        if (on) palette.solid else palette.line,
-                                    ),
+                if (!directReply && question.options.isNotEmpty() && !quickSend) {
+                    View {
+                        attr {
+                            flexDirectionRow()
+                            flexWrap(FlexWrap.WRAP)
+                            marginTop(busChatPx(6f))
+                        }
+                        question.options.forEach { (label, _) ->
+                            val selected = {
+                                label in busApprovalNormalizeLabels(
+                                    question,
+                                    selection()[busApprovalSelectionKey(item.key, question.id)].orEmpty(),
                                 )
                             }
-                            event { click { if (!busy()) onToggleOption(question.id, label) } }
-                            Text {
+                            View {
                                 attr {
-                                    text(label)
-                                    fontSize(busChatPx(12f))
-                                    fontWeightSemiBold()
-                                    color(if (on) palette.onSolid else palette.ink2)
+                                    padding(busChatPx(5f), busChatPx(10f), busChatPx(5f), busChatPx(10f))
+                                    marginRight(busChatPx(6f))
+                                    marginBottom(busChatPx(6f))
+                                    borderRadius(busChatPx(999f))
+                                    backgroundColor(if (selected()) palette.solid else palette.surface)
+                                    border(
+                                        Border(
+                                            1f,
+                                            BorderStyle.SOLID,
+                                            if (selected()) palette.solid else palette.line,
+                                        ),
+                                    )
+                                }
+                                event { click { if (!busy()) onToggleOption(question.id, label) } }
+                                Text {
+                                    attr {
+                                        text(label)
+                                        fontSize(busChatPx(12f))
+                                        fontWeightSemiBold()
+                                        color(if (selected()) palette.onSolid else palette.ink2)
+                                    }
                                 }
                             }
                         }
@@ -955,91 +1131,175 @@ internal fun ViewContainer<*, *>.BusChatApprovalCard(
                 }
             }
         }
-        Text {
-            attr {
-                text("这一轮会停在这里，直到你在手机上或电脑上处理")
-                fontSize(busChatPx(12f))
-                lineHeight(busChatPx(12f) * 1.55f)
-                color(palette.mut)
-                marginTop(busChatPx(7f))
-                lines(Int.MAX_VALUE)
-            }
-        }
-        // 底部一行：左边「本会话内都允许」，右边拒绝 / 批准
-        View {
-            attr {
-                flexDirectionRow()
-                alignItemsCenter()
-                marginTop(busChatPx(11f))
-            }
-            View {
+        vif({ !terminal() }) {
+            Text {
                 attr {
-                    flex(1f)
-                    flexDirectionRow()
-                    alignItemsCenter()
+                    text("这一轮会停在这里，直到你在手机上或电脑上处理")
+                    fontSize(busChatPx(12f))
+                    lineHeight(busChatPx(12f) * 1.55f)
+                    color(palette.mut)
+                    marginTop(busChatPx(7f))
+                    lines(Int.MAX_VALUE)
                 }
-                Image {
+            }
+            when {
+                !item.replyOnly -> View {
                     attr {
-                        src(ImageUri.commonAssets("check.svg"))
-                        size(busChatPx(13f), busChatPx(13f))
-                        tintColor(palette.mut)
+                        flexDirectionRow()
+                        alignItemsCenter()
+                        justifyContentFlexEnd()
+                        marginTop(busChatPx(11f))
+                    }
+                    BusChatApprovalButton(
+                        label = busApprovalSecondaryLabel(false),
+                        variant = BusChatApprovalButtonVariant.SECONDARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = busy,
+                    ) {
+                        onAnswer(false, emptyMap())
+                    }
+                    BusChatApprovalButton(
+                        label = "批准",
+                        variant = BusChatApprovalButtonVariant.PRIMARY,
+                        palette = palette,
+                        enabled = {
+                            canAnswer() && (
+                                item.questions.all { it.options.isEmpty() } ||
+                                    busApprovalHasSelection(item, selection())
+                                )
+                        },
+                        busy = busy,
+                    ) {
+                        onAnswer(true, busApprovalAnswers(item, selection()))
                     }
                 }
-                Text {
+
+                directReply -> View {
                     attr {
-                        text("本会话内都允许")
-                        fontSize(busChatPx(11.5f))
-                        color(palette.mut)
-                        marginLeft(busChatPx(5f))
-                        lines(1)
-                        textOverFlowTail()
+                        flexDirectionRow()
+                        alignItemsCenter()
+                        justifyContentFlexEnd()
+                        marginTop(busChatPx(11f))
                     }
-                }
-            }
-            // 拒绝：白底描边幽灵钮；白色取自 palette.surface，深色下跟着卡片一起翻
-            View {
-                attr {
-                    height(busChatPx(30f))
-                    borderRadius(busChatPx(999f))
-                    flexDirectionRow()
-                    alignItemsCenter()
-                    justifyContentCenter()
-                    backgroundColor(palette.surface)
-                    border(Border(1f, BorderStyle.SOLID, palette.line))
-                    paddingLeft(busChatPx(14f))
-                    paddingRight(busChatPx(14f))
-                }
-                // 事件始终挂着，靠闭包里的 busy() 拦住重复提交
-                event { click { if (!busy()) onDeny() } }
-                Text {
-                    attr {
-                        text("拒绝")
-                        fontSize(busChatPx(12.5f))
-                        fontWeightSemiBold()
-                        color(palette.ink2)
+                    BusChatApprovalButton(
+                        label = busApprovalSecondaryLabel(true),
+                        variant = BusChatApprovalButtonVariant.SECONDARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = busy,
+                    ) {
+                        onAnswer(false, emptyMap())
                     }
+                    BusChatApprovalButton(
+                        label = "回复…",
+                        variant = BusChatApprovalButtonVariant.PRIMARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = busy,
+                        onClick = onCustomReply,
+                    )
                 }
-            }
-            // 批准：墨底白字实心钮
-            View {
-                attr {
-                    height(busChatPx(30f))
-                    borderRadius(busChatPx(999f))
-                    flexDirectionRow()
-                    alignItemsCenter()
-                    justifyContentCenter()
-                    backgroundColor(palette.solid)
-                    paddingLeft(busChatPx(14f))
-                    paddingRight(busChatPx(14f))
-                    marginLeft(busChatPx(8f))
-                }
-                event { click { if (!busy()) onApprove() } }
-                Text {
+
+                quickSend -> View {
                     attr {
-                        text("批准")
-                        fontSize(busChatPx(12.5f))
-                        fontWeightSemiBold()
-                        color(palette.onSolid)
+                        flexDirectionRow()
+                        flexWrap(FlexWrap.WRAP)
+                        justifyContentFlexEnd()
+                        marginTop(busChatPx(11f))
+                    }
+                    item.questions.single().options.forEach { option ->
+                        BusChatApprovalButton(
+                            label = option.first,
+                            variant = BusChatApprovalButtonVariant.SECONDARY,
+                            palette = palette,
+                            enabled = { canAnswer() },
+                            busy = busy,
+                            horizontalPadding = 10f,
+                        ) {
+                            onAnswer(true, mapOf(item.questions.single().id to listOf(option.first)))
+                        }
+                    }
+                    BusChatApprovalButton(
+                        label = busApprovalSecondaryLabel(true),
+                        variant = BusChatApprovalButtonVariant.SECONDARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = busy,
+                        horizontalPadding = 10f,
+                    ) {
+                        onAnswer(false, emptyMap())
+                    }
+                    BusChatApprovalButton(
+                        label = "自定义回复…",
+                        variant = BusChatApprovalButtonVariant.DASHED,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = busy,
+                        horizontalPadding = 10f,
+                        onClick = onCustomReply,
+                    )
+                }
+
+                item.questions.isNotEmpty() -> View {
+                    attr {
+                        flexDirectionRow()
+                        flexWrap(FlexWrap.WRAP)
+                        justifyContentFlexEnd()
+                        marginTop(busChatPx(11f))
+                    }
+                    BusChatApprovalButton(
+                        label = busApprovalSecondaryLabel(true),
+                        variant = BusChatApprovalButtonVariant.SECONDARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = busy,
+                    ) {
+                        onAnswer(false, emptyMap())
+                    }
+                    BusChatApprovalButton(
+                        label = "发送回复",
+                        variant = BusChatApprovalButtonVariant.PRIMARY,
+                        palette = palette,
+                        enabled = { canAnswer() && busApprovalHasSelection(item, selection()) },
+                        busy = busy,
+                    ) {
+                        onAnswer(true, busApprovalAnswers(item, selection()))
+                    }
+                    BusChatApprovalButton(
+                        label = "自定义回复…",
+                        variant = BusChatApprovalButtonVariant.DASHED,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = busy,
+                        horizontalPadding = 10f,
+                        onClick = onCustomReply,
+                    )
+                }
+
+                else -> View {
+                    attr {
+                        flexDirectionRow()
+                        alignItemsCenter()
+                        justifyContentFlexEnd()
+                        marginTop(busChatPx(11f))
+                    }
+                    BusChatApprovalButton(
+                        label = "回复…",
+                        variant = BusChatApprovalButtonVariant.PRIMARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = busy,
+                        onClick = onCustomReply,
+                    )
+                    BusChatApprovalButton(
+                        label = busApprovalSecondaryLabel(true),
+                        variant = BusChatApprovalButtonVariant.SECONDARY,
+                        palette = palette,
+                        enabled = { canAnswer() },
+                        busy = busy,
+                    ) {
+                        onAnswer(false, emptyMap())
                     }
                 }
             }
@@ -1052,6 +1312,130 @@ internal fun ViewContainer<*, *>.BusChatApprovalCard(
                     color(palette.bad)
                     marginTop(busChatPx(6f))
                     lines(Int.MAX_VALUE)
+                }
+            }
+        }
+    }
+}
+
+/** 详情默认三行预览；展开后固定高度滚动，避免长 diff 撑爆消息流 */
+private fun ViewContainer<*, *>.BusChatApprovalDetail(
+    detailText: String,
+    monospace: Boolean,
+    expanded: () -> Boolean,
+    palette: BusChatPalette,
+    onToggle: () -> Unit,
+) {
+    View {
+        attr {
+            backgroundColor(palette.field)
+            borderRadius(BusChatTokens.codeRadius)
+            paddingTop(busChatPx(8f))
+            paddingBottom(busChatPx(8f))
+            paddingLeft(busChatPx(10f))
+            paddingRight(busChatPx(10f))
+            marginTop(busChatPx(9f))
+        }
+        vif({ !expanded() }) {
+            Text {
+                attr {
+                    text(detailText)
+                    fontSize(BusChatTokens.codeSize)
+                    lineHeight(BusChatTokens.codeSize * 1.6f)
+                    if (monospace) fontFamily("monospace")
+                    color(palette.deep)
+                    lines(3)
+                    textOverFlowTail()
+                }
+            }
+        }
+        vif({ expanded() }) {
+            Scroller {
+                attr {
+                    height(busChatPx(144f))
+                    showScrollerIndicator(false)
+                    nestedScroll(KRNestedScrollMode.SELF_FIRST, KRNestedScrollMode.SELF_FIRST)
+                }
+                Text {
+                    attr {
+                        text(detailText)
+                        fontSize(BusChatTokens.codeSize)
+                        lineHeight(BusChatTokens.codeSize * 1.6f)
+                        if (monospace) fontFamily("monospace")
+                        color(palette.deep)
+                    }
+                }
+            }
+        }
+        Text {
+            attr {
+                text(if (expanded()) "收起详情" else "展开详情")
+                fontSize(busChatPx(11f))
+                fontWeightMedium()
+                color(palette.mut)
+                marginTop(busChatPx(5f))
+            }
+            event { click { onToggle() } }
+        }
+    }
+}
+
+private enum class BusChatApprovalButtonVariant { PRIMARY, SECONDARY, DASHED }
+
+private fun ViewContainer<*, *>.BusChatApprovalButton(
+    label: String,
+    variant: BusChatApprovalButtonVariant,
+    palette: BusChatPalette,
+    enabled: () -> Boolean,
+    busy: () -> Boolean,
+    horizontalPadding: Float = 14f,
+    onClick: () -> Unit,
+) {
+    View {
+        attr {
+            minHeight(busChatPx(30f))
+            borderRadius(busChatPx(999f))
+            flexDirectionRow()
+            alignItemsCenter()
+            justifyContentCenter()
+            when (variant) {
+                BusChatApprovalButtonVariant.PRIMARY -> {
+                    backgroundColor(palette.solid)
+                    border(Border(1f, BorderStyle.SOLID, palette.solid))
+                }
+
+                BusChatApprovalButtonVariant.SECONDARY -> {
+                    backgroundColor(palette.surface)
+                    border(Border(1f, BorderStyle.SOLID, palette.line))
+                }
+
+                BusChatApprovalButtonVariant.DASHED -> {
+                    backgroundColor(palette.surface)
+                    border(Border(1f, BorderStyle.DASHED, palette.line))
+                }
+            }
+            paddingLeft(busChatPx(horizontalPadding))
+            paddingRight(busChatPx(horizontalPadding))
+            marginLeft(busChatPx(8f))
+            marginTop(busChatPx(6f))
+            opacity(if (enabled()) 1f else 0.45f)
+        }
+        event { click { if (enabled() && !busy()) onClick() } }
+        vif({ busy() }) {
+            DshLoadingSpinner(
+                diameter = busChatPx(13f),
+                tint = if (variant == BusChatApprovalButtonVariant.PRIMARY) palette.onSolid else palette.ink2,
+            )
+        }
+        vif({ !busy() }) {
+            Text {
+                attr {
+                    text(label)
+                    fontSize(busChatPx(12.5f))
+                    fontWeightSemiBold()
+                    color(
+                        if (variant == BusChatApprovalButtonVariant.PRIMARY) palette.onSolid else palette.ink2,
+                    )
                 }
             }
         }

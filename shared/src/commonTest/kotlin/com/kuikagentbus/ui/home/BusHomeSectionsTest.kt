@@ -63,6 +63,144 @@ class BusHomeSectionsTest {
         replyOnly = replyOnly,
     )
 
+    // ---------- 任务行左滑 ----------
+
+    @Test
+    fun taskSwipeUsesHorizontalIntentAndClampsToActionWidth() {
+        assertEquals(BUS_TASK_SWIPE_AXIS_NONE, busTaskSwipeAxis(3f, 2f, 8f))
+        assertEquals(BUS_TASK_SWIPE_AXIS_HORIZONTAL, busTaskSwipeAxis(-30f, 10f, 8f))
+        assertEquals(BUS_TASK_SWIPE_AXIS_VERTICAL, busTaskSwipeAxis(10f, -30f, 8f))
+        assertEquals(-80f, busTaskSwipeOffset(0f, -200f, 80f))
+        assertEquals(0f, busTaskSwipeOffset(0f, 50f, 80f))
+        assertEquals(-30f, busTaskSwipeOffset(-10f, -20f, 80f))
+    }
+
+    @Test
+    fun taskSwipeSnapsPastThresholdAndOtherwiseCloses() {
+        assertEquals(-80f, busTaskSwipeTarget(-29f, 80f))
+        assertEquals(0f, busTaskSwipeTarget(-27f, 80f))
+        assertEquals(-80f, busTaskSwipeTarget(-80f, 80f))
+    }
+
+    @Test
+    fun taskSwipeRemoveTapUsesRightActionArea() {
+        assertFalse(busTaskSwipeTapIsRemove(pageX = 339f, cardLeft = 20f, cardWidth = 400f, actionWidth = 80f))
+        assertTrue(busTaskSwipeTapIsRemove(pageX = 340f, cardLeft = 20f, cardWidth = 400f, actionWidth = 80f))
+        assertTrue(busTaskSwipeTapIsRemove(pageX = 419f, cardLeft = 20f, cardWidth = 400f, actionWidth = 80f))
+        assertFalse(busTaskSwipeTapIsRemove(pageX = 419f, cardLeft = 20f, cardWidth = 400f, actionWidth = 0f))
+    }
+
+    @Test
+    fun taskSwipeSurvivesUnchangedSnapshotRefresh() {
+        val rows = busTaskAreaRecentRows(listOf(task("a", "running", false, updatedAt = "2026-11-26T10:00:00Z")))
+        val key = busTaskSwipeKey((rows.single() as BusTaskAreaRow.Task).task)
+        val state = BusTaskSwipeState()
+        state.begin(key, 0f)
+        state.move(key, -40f)
+
+        state.prepareForRowRefresh(rows, rows.map { it }, force = false)
+
+        assertTrue(state.isDragging(key))
+        assertEquals(-40f, state.offset(key))
+    }
+
+    @Test
+    fun taskSwipeStaysOpenAcrossUnchangedSnapshotRefresh() {
+        val rows = busTaskAreaRecentRows(listOf(task("a", "running", false)))
+        val key = busTaskSwipeKey((rows.single() as BusTaskAreaRow.Task).task)
+        val state = BusTaskSwipeState()
+        state.begin(key, 0f)
+        state.snap(key, -80f)
+
+        state.prepareForRowRefresh(rows, rows.map { it }, force = false)
+
+        assertTrue(state.hasOpenRow())
+        assertEquals(-80f, state.offset(key))
+    }
+
+    @Test
+    fun taskSwipeClosesWhenItsOwnRowIsReplaced() {
+        val rows = busTaskAreaRecentRows(listOf(task("a", "running", false)))
+        val key = busTaskSwipeKey((rows.single() as BusTaskAreaRow.Task).task)
+        val changed = busTaskAreaRecentRows(listOf(task("a", "completed", false)))
+        val state = BusTaskSwipeState()
+        state.begin(key, 0f)
+        state.move(key, -80f)
+
+        state.prepareForRowRefresh(rows, changed, force = false)
+
+        assertFalse(state.hasOpenRow())
+        assertEquals(0f, state.offset(key))
+    }
+
+    @Test
+    fun taskSwipeSurvivesAnotherRowsContentRefresh() {
+        val rows = busTaskAreaRecentRows(
+            listOf(task("a", "running", false), task("b", "running", false)),
+        )
+        val key = busTaskSwipeKey((rows.first() as BusTaskAreaRow.Task).task)
+        val changed = rows.mapIndexed { index, row ->
+            if (index == 0) row else (row as BusTaskAreaRow.Task).let {
+                it.copy(task = it.task.copy(status = "completed"))
+            }
+        }
+        val state = BusTaskSwipeState()
+        state.begin(key, 0f)
+        state.snap(key, -80f)
+
+        state.prepareForRowRefresh(rows, changed, force = false)
+
+        assertEquals(-80f, state.offset(key))
+    }
+
+    @Test
+    fun taskSwipeClosesWhenRowStructureChangesOrRebuildIsForced() {
+        val rows = busTaskAreaRecentRows(listOf(task("a", "running", false)))
+        val key = busTaskSwipeKey((rows.single() as BusTaskAreaRow.Task).task)
+        val state = BusTaskSwipeState()
+        state.begin(key, 0f)
+        state.snap(key, -80f)
+
+        state.prepareForRowRefresh(rows, rows.drop(1), force = false)
+        assertFalse(state.hasOpenRow())
+
+        state.begin(key, 0f)
+        state.snap(key, -80f)
+        state.prepareForRowRefresh(rows, rows, force = true)
+        assertFalse(state.hasOpenRow())
+    }
+
+    @Test
+    fun taskSwipeStateReportsUnsettledDragForRefreshCancellation() {
+        val state = BusTaskSwipeState()
+        state.begin("codex|a", 0f)
+        state.move("codex|a", -40f)
+
+        assertTrue(state.hasOpenRow())
+        state.closeAll()
+
+        assertFalse(state.hasOpenRow())
+        assertEquals(0f, state.offset("codex|a"))
+    }
+
+    @Test
+    fun taskSwipeStateKeepsOnlyOneRowOpen() {
+        val state = BusTaskSwipeState()
+        state.begin("codex|a", 0f)
+        state.move("codex|a", -80f)
+        state.snap("codex|a", -80f)
+        assertEquals(-80f, state.offset("codex|a"))
+
+        state.begin("codex|b", 0f)
+        state.move("codex|b", -80f)
+        state.snap("codex|b", -80f)
+        assertEquals(0f, state.offset("codex|a"))
+        assertEquals(-80f, state.offset("codex|b"))
+
+        state.closeAll()
+        assertEquals(0f, state.offset("codex|b"))
+    }
+
     // ---------- 最近视图：两张容器卡 ----------
 
     @Test

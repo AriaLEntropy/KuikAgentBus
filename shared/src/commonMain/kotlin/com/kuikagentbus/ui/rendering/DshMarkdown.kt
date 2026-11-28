@@ -8,22 +8,25 @@ import com.tencent.kuikly.core.base.ComposeView
 import com.tencent.kuikly.core.base.ViewBuilder
 import com.tencent.kuikly.core.base.ViewContainer
 import com.tencent.kuikly.core.directives.vbind
-import com.tencent.kuikly.core.directives.vfor
+import com.tencent.kuikly.core.directives.vforIndex
 import com.tencent.kuikly.core.reactive.ReactiveObserver
 import com.tencent.kuikly.core.reactive.handler.*
 import com.tencent.kuikly.core.views.View
 import com.tencent.kuiklybase.components.DefaultComponentsBridge
 import com.tencent.kuiklybase.components.markdownComponents
-import com.tencent.kuiklybase.KuiklyStreamingMarkdown
+import com.tencent.kuiklybase.components.MarkdownComponents
 import com.tencent.kuiklybase.config.FontWeight
 import com.tencent.kuiklybase.config.MarkdownColors
 import com.tencent.kuiklybase.config.MarkdownConfig
 import com.tencent.kuiklybase.config.MarkdownDimens
 import com.tencent.kuiklybase.config.MarkdownTypography
 import com.tencent.kuiklybase.config.TextStyleConfig
+import com.tencent.kuiklybase.parser.parseMarkdown
+import com.tencent.kuiklybase.render.renderMarkdownElement
 import com.tencent.kuiklybase.streaming.MarkdownBlock
 import com.tencent.kuiklybase.streaming.MarkdownStreamingState
 import com.tencent.kuikly.core.timer.setTimeout
+import org.intellij.markdown.MarkdownTokenTypes
 
 /** 段间距相对字号的倍数。 */
 private const val DSH_CHAT_BLOCK_RATIO = 1.2f
@@ -50,6 +53,21 @@ class DshMarkdownView : ComposeView<DshMarkdownAttr, ComposeEvent>() {
 
     override fun body(): ViewBuilder {
         val ctx = this
+        val components = markdownComponents(
+            codeFence = { model, container ->
+                container.dshCodeFenceBlock(
+                    model = model,
+                    maxWidth = ctx.attr.codeBlockMaxWidth,
+                ) {
+                    val bridge = ctx.getPager().acquireModule<BridgeModule>(BridgeModule.MODULE_NAME)
+                    bridge.copyToPasteboard(it)
+                    bridge.toast("代码已复制")
+                }
+            },
+            paragraph = { model, container ->
+                DefaultComponentsBridge.paragraph(model, container)
+            },
+        )
         return {
             View {
                 attr {
@@ -57,40 +75,24 @@ class DshMarkdownView : ComposeView<DshMarkdownAttr, ComposeEvent>() {
                         width(ctx.attr.contentWidth)
                     }
                 }
-                // vforLazy will not create later siblings of a nested vfor
-                // after the row is already built (paragraph stays, code fence
-                // never mounts). Remount when the block count changes so
-                // KuiklyStreamingMarkdown can paint every block, including
-                // the component's own codeFence.
-                vbind({ ctx.treeEpoch }) {
-                    vfor({ ctx.blockList }) { block ->
-                        View {
-                            attr {
-                                if (ctx.attr.contentWidth > 0f) {
-                                    width(ctx.attr.contentWidth)
+                vbind({ if (ctx.attr.streaming) ctx.treeEpoch else ctx.attr.content }) {
+                    if (!ctx.attr.streaming) {
+                        with(ctx) { dshStaticMarkdown(components) }
+                    } else {
+                        // block 数量变化时重挂载，确保懒列表中的后续 block 都能创建
+                        vforIndex({ ctx.blockList }) { block, index, _ ->
+                            View {
+                                attr {
+                                    if (ctx.attr.contentWidth > 0f) {
+                                        width(ctx.attr.contentWidth)
+                                    }
                                 }
-                            }
-                            vbind({
-                                val live = block.blockIndex == ctx.blockCount - 1
-                                if (live) ctx.liveKey else block.id
-                            }) {
-                                KuiklyStreamingMarkdown(
-                                    state = ctx.streamingState,
-                                    block = block,
-                                    config = ctx.markdownConfig(),
-                                    components = markdownComponents(
-                                        codeFence = { model, container ->
-                                            container.dshCodeFenceBlock(model) {
-                                                val bridge = ctx.getPager().acquireModule<BridgeModule>(BridgeModule.MODULE_NAME)
-                                                bridge.copyToPasteboard(it)
-                                                bridge.toast("代码已复制")
-                                            }
-                                        },
-                                        paragraph = { model, container ->
-                                            DefaultComponentsBridge.paragraph(model, container)
-                                        },
-                                    ),
-                                )
+                                vbind({
+                                    val live = block.blockIndex == ctx.blockCount - 1
+                                    if (live) ctx.liveKey else block.id
+                                }) {
+                                    with(ctx) { dshStreamingMarkdown(block, components, index > 0) }
+                                }
                             }
                         }
                     }
@@ -188,6 +190,46 @@ class DshMarkdownView : ComposeView<DshMarkdownAttr, ComposeEvent>() {
         flexNode.markDirty()
     }
 
+    /** 首块直接渲染，块间距只留在块与块之间，避免正文顶部多出一行 */
+    private fun ViewContainer<*, *>.dshStaticMarkdown(components: MarkdownComponents) {
+        val content = DshMath.transform(this@DshMarkdownView.attr.content)
+        if (content.isBlank()) return
+        val parsed = parseMarkdown(content)
+        parsed.node.children
+            .filter { it.type != MarkdownTokenTypes.EOL }
+            .forEachIndexed { index, node ->
+                renderMarkdownElement(
+                    node = node,
+                    components = components,
+                    content = parsed.content,
+                    config = this@DshMarkdownView.markdownConfig(),
+                    referenceLinkHandler = parsed.referenceLinkHandler,
+                    includeSpacer = index > 0,
+                )
+            }
+    }
+
+    private fun ViewContainer<*, *>.dshStreamingMarkdown(
+        block: MarkdownBlock,
+        components: MarkdownComponents,
+        needsLeadingSpacer: Boolean,
+    ) {
+        val parsed = this@DshMarkdownView.streamingState.parseResult ?: return
+        val node = this@DshMarkdownView.streamingState.blockNodes.getOrNull(block.blockIndex) ?: return
+        val config = this@DshMarkdownView.markdownConfig()
+        if (needsLeadingSpacer) {
+            View { attr { height(config.padding.block) } }
+        }
+        renderMarkdownElement(
+            node = node,
+            components = components,
+            content = parsed.content,
+            config = config,
+            referenceLinkHandler = parsed.referenceLinkHandler,
+            includeSpacer = false,
+        )
+    }
+
     private fun markdownConfig(): MarkdownConfig {
         val dark = attr.darkMode
         val text = if (dark) 0xFFF5F6F7 else 0xFF1F1F23
@@ -262,6 +304,7 @@ class DshMarkdownView : ComposeView<DshMarkdownAttr, ComposeEvent>() {
 
 class DshMarkdownAttr : ComposeAttr() {
     var contentWidth: Float by observable(0f)
+    var codeBlockMaxWidth: Float by observable(0f)
     var typography: DshTypography by observable(DshTypography.Default)
     var content: String by observable("")
     var streaming: Boolean by observable(false)

@@ -41,6 +41,40 @@ data class BusCommand(
     val tooLong: Boolean get() = busCommandTooLong(json)
 }
 
+/** 重试可以复用身份，但不能把界面上的新答案偷偷换成旧命令内容 */
+internal fun busCommandMatchesRetryPayload(
+    command: BusCommand,
+    build: (id: String, createdAt: String) -> String,
+): Boolean = command.json == build(command.id, command.createdAt)
+
+internal data class BusRetryCommand(
+    val command: BusCommand,
+    val result: BusSendResult,
+)
+
+internal enum class BusRetryCommandDecision { Reuse, Replace, Reject }
+
+/**
+ * 审批改答不能复用旧 id：Host 只按 id 去重，会把新答案误当成旧命令。
+ * 只有 HTTP 4xx 能确定旧命令未被接受；断线、5xx 与超时都可能已经送达
+ */
+internal fun busRetryCommandDecision(
+    previous: BusRetryCommand?,
+    requireSamePayload: Boolean,
+    build: (id: String, createdAt: String) -> String,
+): BusRetryCommandDecision {
+    if (previous == null) return BusRetryCommandDecision.Replace
+    if (!requireSamePayload || busCommandMatchesRetryPayload(previous.command, build)) {
+        return BusRetryCommandDecision.Reuse
+    }
+    val result = previous.result
+    return if (result is BusSendResult.Failed && result.status in 400..499) {
+        BusRetryCommandDecision.Replace
+    } else {
+        BusRetryCommandDecision.Reject
+    }
+}
+
 sealed class BusSendResult {
     abstract val retryable: Boolean
     abstract val message: String

@@ -35,6 +35,8 @@ class BusStore {
         private set
     var recentResults: List<JsonObject> = emptyList()
         private set
+    var recentMessages: List<JsonObject> = emptyList()
+        private set
     var messagesByTask: Map<String, List<JsonObject>> = emptyMap()
         private set
     var skillListsByKey: Map<String, JsonObject> = emptyMap()
@@ -42,6 +44,7 @@ class BusStore {
     var skillContentsById: Map<String, JsonObject> = emptyMap()
         private set
     private var hasMoreByTask: Map<String, Boolean> = emptyMap()
+    private var messageEntriesByTask: Map<String, BusTaskMessageCacheEntry> = emptyMap()
     private var generatedAt: String = ""
 
     fun bindDescribe(decision: DescribeDecision) {
@@ -76,6 +79,12 @@ class BusStore {
         tasks = snapshot.objects("tasks")
         projects = snapshot.objects("projects")
         recentResults = snapshot.objects("recentResults")
+        recentMessages = emptyList()
+        snapshot.objects("recentMessages").forEach { payload ->
+            acceptTaskMessages(payload)?.let { accepted ->
+                recentMessages = recentMessages + accepted
+            }
+        }
         return SnapshotReceipt(seq, tasks.size)
     }
 
@@ -93,7 +102,9 @@ class BusStore {
                 val id = event.string("taskId") ?: return null
                 tasks = tasks.filter { it.string("id") != id }
                 messagesByTask = messagesByTask - id
+                messageEntriesByTask = messageEntriesByTask - id
                 hasMoreByTask = hasMoreByTask - id
+                recentMessages = recentMessages.filter { it.string("taskId") != id }
                 skillListsByKey = skillListsByKey.filterKeys { !it.endsWith("|$id") }
                 null
             }
@@ -103,10 +114,8 @@ class BusStore {
                 val agentId = payload.string("agentId") ?: return null
                 val task = taskById(taskId) ?: return null
                 if (task.string("agentId") != agentId) return null
-                messagesByTask = messagesByTask + (taskId to payload.objects("messages"))
-                hasMoreByTask = hasMoreByTask + (
-                    taskId to ((payload["hasMore"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull() == true)
-                    )
+                val accepted = acceptTaskMessages(payload) ?: return null
+                recentMessages = listOf(accepted)
                 null
             }
             "commandResult" -> {
@@ -157,10 +166,28 @@ class BusStore {
         put("tasks", JsonArray(tasks))
         put("projects", JsonArray(projects))
         put("recentResults", JsonArray(recentResults))
-        put("recentMessages", buildJsonArray { })
+        put("recentMessages", JsonArray(recentMessages))
         put("seq", JsonPrimitive(seq))
         put("generatedAt", JsonPrimitive(generatedAt))
     }.toString()
+
+    private fun acceptTaskMessages(payload: JsonObject): JsonObject? {
+        val taskId = payload.string("taskId") ?: return null
+        val expectedAgentId = taskById(taskId)?.string("agentId") ?: return null
+        val entry = busTaskMessageCacheEntry(
+            current = messageEntriesByTask[taskId],
+            taskId = taskId,
+            expectedAgentId = expectedAgentId,
+            payloadJson = payload.toString(),
+        ) ?: return null
+        val accepted = busParse(entry.json) as JsonObject
+        messageEntriesByTask = messageEntriesByTask + (taskId to entry)
+        messagesByTask = messagesByTask + (taskId to accepted.objects("messages"))
+        hasMoreByTask = hasMoreByTask + (
+            taskId to ((accepted["hasMore"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull() == true)
+        )
+        return accepted
+    }
 
     private fun JsonObject.objects(key: String): List<JsonObject> =
         (this[key] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: emptyList()

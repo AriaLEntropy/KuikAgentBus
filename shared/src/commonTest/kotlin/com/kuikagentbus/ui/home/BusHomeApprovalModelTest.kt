@@ -5,6 +5,7 @@ import com.kuikagentbus.protocol.busParse
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -49,6 +50,37 @@ class BusHomeApprovalModelTest {
         val question = task.questions.single()
         assertTrue(question.multiSelect)
         assertEquals(listOf("relay.log" to "", "tunnel.log" to ""), question.options)
+    }
+
+    @Test
+    fun pendingRequestKeepsFreeTextQuestionWithoutOptions() {
+        val snapshot = """
+            {"agents":[{"agentId":"host-1","name":"pc","platform":"windows","online":true,
+              "lastSeenAt":"","appVersion":"","connectors":[{"kind":"dsh","connectorId":"s1",
+              "displayName":"DSH","available":true,"enabled":true,"status":"online"}]}],
+             "tasks":[{"id":"dsh:s1","agentId":"host-1","source":"dsh","title":"补充说明",
+              "status":"waitingApproval","origin":"watch","controllable":true,
+              "startedAt":"","updatedAt":"2026-11-24T10:00:00Z",
+              "pendingRequest":{"id":"ask-1","kind":"input","summary":"请补充说明",
+              "questions":[{"id":"note","header":"补充说明","question":"请直接回复","options":[]}]}}],
+             "projects":[],"recentResults":[],"seq":1,"generatedAt":""}
+        """.trimIndent()
+        val store = BusStore()
+        assertNotNull(store.applySnapshot(busParse(snapshot)))
+        val item = store.toHomeView().approvalItems(emptySet()).single()
+        assertEquals(
+            listOf(
+                BusApprovalQuestion(
+                    id = "note",
+                    question = "请直接回复",
+                    options = emptyList(),
+                    multiSelect = false,
+                    header = "补充说明",
+                ),
+            ),
+            item.questions,
+        )
+        assertTrue(busApprovalRequiresDirectReply(item))
     }
 
     @Test
@@ -142,6 +174,31 @@ class BusHomeApprovalModelTest {
         assertEquals(tasks, tasks.forAgent(""))
         assertEquals(emptySet<String>(), busAgentFilterSet(""))
         assertEquals(setOf("codex"), busAgentFilterSet("codex"))
+    }
+
+    @Test
+    fun agentFilterPreferenceRoundTripsAndStaysWithItsHost() {
+        val values = mutableMapOf<String, String>()
+        busSaveAgentFilter("host-a", setOf("acp:claude-code", "dsh"), values::put)
+        busSaveAgentFilter("host-b", setOf("codex"), values::put)
+
+        assertEquals(setOf("acp:claude-code", "dsh"), busLoadAgentFilter("host-a", values::get))
+        assertEquals(setOf("codex"), busLoadAgentFilter("host-b", values::get))
+        assertEquals(emptySet(), busLoadAgentFilter("host-c", values::get))
+        assertEquals(2, values.size)
+    }
+
+    @Test
+    fun savedAgentFilterSurvivesTemporaryAgentLoss() {
+        val saved = setOf("acp:claude-code", "dsh")
+        assertEquals(saved, busReconcileSavedAgentFilter(saved, setOf("codex")))
+        assertEquals(saved, busReconcileSavedAgentFilter(saved, emptySet()))
+        assertEquals(
+            emptySet<String>(),
+            busReconcileSavedAgentFilter(saved, setOf("acp:claude-code", "dsh")),
+        )
+        assertEquals(saved, busReconcileSavedAgentFilter(saved, setOf("acp:claude-code")))
+        assertEquals(emptySet<String>(), busReconcileSavedAgentFilter(emptySet(), setOf("codex")))
     }
 
     @Test
@@ -256,15 +313,16 @@ class BusHomeApprovalModelTest {
     }
 
     @Test
-    fun approvalItemDetailFallsBackToSummaryForOldSnapshots() {
+    fun approvalItemKeepsSummarySeparateWhenDetailIsMissing() {
         val withDetail = approvalTask(id = "dsh:a", requestId = "r1", detail = "npm test -- --filter settings")
             .toApprovalItem()
         assertEquals("npm test -- --filter settings", withDetail.detail)
         assertEquals("npm test -- --filter settings", busApprovalCommandText(withDetail))
-        // 电脑端没带 detail（旧数据）才退回 summary 这句话标题
+        assertEquals("第一个到的一条", busApprovalSummaryText(withDetail))
         val withoutDetail = approvalTask(id = "dsh:b", requestId = "r1", detail = "").toApprovalItem()
         assertEquals("", withoutDetail.detail)
-        assertEquals("第一个到的一条", busApprovalCommandText(withoutDetail))
+        assertEquals("", busApprovalCommandText(withoutDetail))
+        assertEquals("第一个到的一条", busApprovalSummaryText(withoutDetail))
     }
 
     @Test

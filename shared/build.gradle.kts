@@ -114,6 +114,10 @@ kotlin {
                 implementation(libs.ktor.client.js)
             }
         }
+        val jsTest by getting {
+            // 主源码已有 Kuikly 入口，测试源码不再重复编译同名导出
+            kotlin.exclude("**/KuiklyCoreEntry.kt")
+        }
         val iosX64Test by getting
         val iosArm64Test by getting
         val iosSimulatorArm64Test by getting

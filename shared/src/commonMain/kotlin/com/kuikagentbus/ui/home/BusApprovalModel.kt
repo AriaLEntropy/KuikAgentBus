@@ -17,6 +17,12 @@ internal const val BUS_APPROVAL_FILTER_ALL = "all"
 internal const val BUS_APPROVAL_FILTER_DECISION = "decision"
 internal const val BUS_APPROVAL_FILTER_REPLY = "reply"
 
+/** 未确认的审批不能改答案重发；只有明确的 HTTP 4xx 拒绝才允许生成新命令 */
+internal const val BUS_APPROVAL_PAYLOAD_CHANGED = "上次审批结果未确认，请等待电脑处理后再试"
+
+internal fun busApprovalCommandRetryKey(agentId: String, taskId: String, requestId: String): String =
+    listOf("approve", agentId, taskId, requestId).joinToString("|")
+
 /** 一个筛选段：id、chip 文案、还剩下多少条没处理。 */
 internal data class BusApprovalFilterTab(val id: String, val label: String, val count: Int)
 
@@ -27,6 +33,154 @@ internal data class BusApprovalFilterTab(val id: String, val label: String, val 
  * 值用来决定标题后面追加「已批准」还是「已拒绝」（回复类卡片固定「已回复」）
  */
 internal typealias BusApprovalAnswered = Map<String, Boolean>
+
+/** 一条审批/提问在手机上的生命周期；电脑先处理与请求失效是两个不同终态 */
+internal enum class BusApprovalPhase { Pending, Submitting, Answered, Failed, DesktopHandled, Invalid }
+
+internal data class BusApprovalRequestState(
+    val key: String,
+    val phase: BusApprovalPhase = BusApprovalPhase.Pending,
+    /** 每次新请求或新提交都递增，迟到的旧回执靠它失效 */
+    val attempt: Int = 0,
+    /** 权威快照里已没有这个请求，等回执区分电脑已处理与请求失效 */
+    val missingFromLiveSnapshot: Boolean = false,
+    /** 首次进入终态的时间，用于给本地终态目录设保留上限 */
+    val terminalAtMs: Long = 0L,
+    /** 请求身份不随 summary/detail/questions 变化，终态不会被缓存内容复活 */
+    val requestId: String = key,
+)
+
+internal fun busApprovalObserveRequest(
+    state: BusApprovalRequestState,
+    nextKey: String?,
+    authoritative: Boolean,
+): BusApprovalRequestState {
+    val key = nextKey.orEmpty()
+    if (key.isNotBlank()) {
+        return when {
+            key != state.key -> BusApprovalRequestState(key, attempt = state.attempt + 1)
+            state.phase == BusApprovalPhase.DesktopHandled || state.phase == BusApprovalPhase.Invalid -> state
+            else -> state.copy(missingFromLiveSnapshot = false)
+        }
+    }
+    if (!authoritative) return state
+    return when (state.phase) {
+        BusApprovalPhase.Pending -> state.copy(
+            phase = BusApprovalPhase.DesktopHandled,
+            missingFromLiveSnapshot = true,
+        )
+        BusApprovalPhase.Failed -> state.copy(phase = BusApprovalPhase.Invalid, missingFromLiveSnapshot = true)
+        BusApprovalPhase.Submitting -> state.copy(missingFromLiveSnapshot = true)
+        else -> state
+    }
+}
+
+/** 内容变化只重置可编辑状态；同一 requestId 的终态与在途回执必须保留 */
+internal fun busApprovalObserveContent(
+    state: BusApprovalRequestState,
+    requestId: String,
+    contentKey: String,
+    authoritative: Boolean,
+): BusApprovalRequestState {
+    if (requestId != state.requestId) {
+        return BusApprovalRequestState(contentKey, attempt = state.attempt + 1, requestId = requestId)
+    }
+    return when {
+        contentKey == state.key -> busApprovalObserveRequest(state, contentKey, authoritative)
+        state.phase == BusApprovalPhase.Submitting -> state
+        state.phase == BusApprovalPhase.Answered ||
+            state.phase == BusApprovalPhase.DesktopHandled ||
+            state.phase == BusApprovalPhase.Invalid -> state.copy(key = contentKey)
+        else -> BusApprovalRequestState(
+            contentKey,
+            attempt = state.attempt + 1,
+            requestId = requestId,
+        )
+    }
+}
+
+/** 一次状态迁移只提示一次，供聊天页与审批中心共用 */
+internal fun busApprovalNotice(
+    previous: BusApprovalRequestState,
+    next: BusApprovalRequestState,
+): String? = when {
+    previous.key != next.key -> null
+    next.phase == BusApprovalPhase.DesktopHandled &&
+        previous.phase != BusApprovalPhase.DesktopHandled -> "已在电脑上处理"
+    next.phase == BusApprovalPhase.Invalid &&
+        previous.phase != BusApprovalPhase.Invalid -> "请求已失效"
+    else -> null
+}
+
+/** requestId 换了才解除旧请求的在途锁；同 id 的内容变化仍只允许一条 approve */
+internal fun busApprovalBusyAfterRequestChange(currentRequestId: String, nextRequestId: String): String =
+    if (currentRequestId == nextRequestId) currentRequestId else ""
+
+/** 迟到回执只能释放自己那条请求的在途锁 */
+internal fun busApprovalBusyAfterResult(currentRequestId: String, finishedRequestId: String): String =
+    if (currentRequestId == finishedRequestId) "" else currentRequestId
+
+internal fun busApprovalBeginAnswer(state: BusApprovalRequestState): BusApprovalRequestState =
+    if (state.phase == BusApprovalPhase.Pending || state.phase == BusApprovalPhase.Failed) {
+        state.copy(phase = BusApprovalPhase.Submitting, attempt = state.attempt + 1)
+    } else {
+        state
+    }
+
+internal fun busApprovalFinishAnswer(
+    state: BusApprovalRequestState,
+    requestKey: String,
+    attempt: Int,
+    ok: Boolean,
+): BusApprovalRequestState {
+    if (state.key != requestKey || state.attempt != attempt || state.phase != BusApprovalPhase.Submitting) {
+        return state
+    }
+    return state.copy(
+        phase = when {
+            ok -> BusApprovalPhase.Answered
+            state.missingFromLiveSnapshot -> BusApprovalPhase.Invalid
+            else -> BusApprovalPhase.Failed
+        },
+    )
+}
+
+internal fun busApprovalSecondaryLabel(replyOnly: Boolean): String = if (replyOnly) "跳过" else "拒绝"
+
+/** 同一 requestId 的内容指纹；问题或选项变化时必须重新播种并递增 attempt */
+internal fun busApprovalContentKey(item: BusApprovalItem): String = buildString {
+    append(item.kind).append('\u0000')
+    append(item.summary).append('\u0000')
+    append(item.detail).append('\u0000')
+    append(item.replyOnly).append('\u0000')
+    item.questions.forEach { question ->
+        append(question.id).append('\u0000')
+        append(question.header).append('\u0000')
+        append(question.question).append('\u0000')
+        append(question.multiSelect).append('\u0000')
+        question.options.forEach { option ->
+            append(option.first).append('\u0000')
+            append(option.second).append('\u0000')
+        }
+        append('\u0001')
+    }
+}
+
+/** 卡片标题后的终态文案；进行中与失败仍由错误行表达 */
+internal fun busApprovalPhaseLabel(
+    phase: BusApprovalPhase,
+    allow: Boolean?,
+    replyOnly: Boolean,
+): String = when (phase) {
+    BusApprovalPhase.Answered -> allow?.let { busApprovalDecisionText(replyOnly, it) }.orEmpty()
+    BusApprovalPhase.DesktopHandled -> "已在电脑上处理"
+    BusApprovalPhase.Invalid -> "请求已失效"
+    else -> ""
+}
+
+/** 只有待处理或提交失败后允许再次提交 */
+internal fun busApprovalCanAnswer(phase: BusApprovalPhase): Boolean =
+    phase == BusApprovalPhase.Pending || phase == BusApprovalPhase.Failed
 
 /** 卡片归属的筛选段：`replyOnly` 走「等待输入」，其余（命令/改动/权限）走「待审批」。 */
 internal fun busApprovalFilterId(item: BusApprovalItem): String =
@@ -40,8 +194,9 @@ internal fun busApprovalFilterId(item: BusApprovalItem): String =
 internal fun busApprovalFilterTabs(
     items: List<BusApprovalItem>,
     answered: BusApprovalAnswered,
+    phases: Map<String, BusApprovalRequestState> = emptyMap(),
 ): List<BusApprovalFilterTab> {
-    val open = items.filterNot { it.key in answered }
+    val open = items.filter { busApprovalIsOpen(it, answered, phases) }
     return listOf(
         BusApprovalFilterTab(BUS_APPROVAL_FILTER_ALL, "全部", open.size),
         BusApprovalFilterTab(
@@ -72,7 +227,62 @@ internal fun busApprovalHasOpenItems(
     items: List<BusApprovalItem>,
     filter: String,
     answered: BusApprovalAnswered,
-): Boolean = busApprovalVisibleItems(items, filter).any { it.key !in answered }
+    phases: Map<String, BusApprovalRequestState> = emptyMap(),
+): Boolean = busApprovalVisibleItems(items, filter).any { busApprovalIsOpen(it, answered, phases) }
+
+/** 本地已答复、电脑先处理、请求失效都不再占用待处理计数 */
+internal fun busApprovalIsOpen(
+    item: BusApprovalItem,
+    answered: BusApprovalAnswered,
+    phases: Map<String, BusApprovalRequestState>,
+): Boolean {
+    if (item.key in answered) return false
+    val phase = phases[item.key]?.phase ?: BusApprovalPhase.Pending
+    return phase == BusApprovalPhase.Pending ||
+        phase == BusApprovalPhase.Submitting ||
+        phase == BusApprovalPhase.Failed
+}
+
+/** 首页只渲染仍开放的请求；终态卡收起，提示由状态迁移负责 */
+internal fun busApprovalOpenItems(
+    items: List<BusApprovalItem>,
+    answered: BusApprovalAnswered,
+    phases: Map<String, BusApprovalRequestState>,
+): List<BusApprovalItem> = items.filter { busApprovalIsOpen(it, answered, phases) }
+
+/** 实时请求全部保留，消失的终态只保留最近一批，避免本地目录长期无界增长 */
+internal fun busApprovalRetainedKeys(
+    liveKeys: Set<String>,
+    states: Map<String, BusApprovalRequestState>,
+    terminalLimit: Int = 64,
+): Set<String> {
+    val terminal = states.keys.filter { key ->
+        key !in liveKeys && states.getValue(key).phase in setOf(
+            BusApprovalPhase.Submitting,
+            BusApprovalPhase.Failed,
+            BusApprovalPhase.DesktopHandled,
+            BusApprovalPhase.Invalid,
+        )
+    }
+    return liveKeys + terminal
+        .sortedWith(compareByDescending<String> { states.getValue(it).terminalAtMs }
+            .thenByDescending { states.getValue(it).attempt })
+        .take(terminalLimit)
+}
+
+/** 页面只在新进入终态时盖时间戳，普通快照轮询不能改变淘汰顺序 */
+internal fun busApprovalWithTerminalTime(
+    state: BusApprovalRequestState,
+    previous: BusApprovalRequestState,
+    nowMs: Long,
+): BusApprovalRequestState {
+    val terminal = state.phase in setOf(
+        BusApprovalPhase.DesktopHandled,
+        BusApprovalPhase.Invalid,
+        BusApprovalPhase.Answered,
+    )
+    return if (terminal && previous.phase != state.phase) state.copy(terminalAtMs = nowMs) else state
+}
 
 /**
  * `vforLazy` 只能吃一维列表：当前段的卡片，末尾固定挂一个空态行
@@ -102,8 +312,11 @@ internal fun busApprovalKindLabel(kind: String): String = when (kind) {
 }
 
 /** 处理完追加到标题后的状态字样。 */
-internal fun busApprovalDecisionLabel(item: BusApprovalItem, allow: Boolean): String = when {
-    item.replyOnly -> "已回复"
+internal fun busApprovalDecisionLabel(item: BusApprovalItem, allow: Boolean): String =
+    busApprovalDecisionText(item.replyOnly, allow)
+
+internal fun busApprovalDecisionText(replyOnly: Boolean, allow: Boolean): String = when {
+    replyOnly -> "已回复"
     allow -> "已批准"
     else -> "已拒绝"
 }
@@ -120,11 +333,15 @@ internal fun busApprovalTitle(
 /**
  * 等宽命令块要显示的内容；只有走「批准 / 拒绝」的卡片才有，回复类卡片为空串
  *
- * 优先 `detail`（协议里放的是命令原文或 diff 摘要，HTML 那块 `npm test -- --filter settings`
- * 就是它），电脑端没给 `detail` 时才退回 `summary` 这句话标题
+ * 协议里的 `detail` 放命令原文或 diff 摘要，摘要 `summary` 始终单独显示，
+ * 电脑端没给 `detail` 时不再把摘要重复塞进命令块
  */
 internal fun busApprovalCommandText(item: BusApprovalItem): String =
-    if (item.replyOnly) "" else item.detail.ifBlank { item.summary }
+    if (item.replyOnly) "" else item.detail
+
+/** 命令、改动和权限卡的摘要；回复类卡片由问题正文承担说明 */
+internal fun busApprovalSummaryText(item: BusApprovalItem): String =
+    if (item.replyOnly) "" else item.summary
 
 /**
  * 14/20 的问题正文行
@@ -177,11 +394,49 @@ internal fun busApprovalToggleOption(
     }
 }
 
-/** 这张卡当前问题里有没有勾选（决定主操作按钮是实心还是描边）。 */
+/**
+ * 第一次见到请求时给单选问题播种第一项
+ *
+ * 已经存在 key 就原样保留，包括用户主动清空的空列表；普通快照轮询不能替用户改答案
+ */
+internal fun busApprovalSeedSelection(
+    itemKey: String,
+    questions: List<BusApprovalQuestion>,
+    selection: Map<String, List<String>>,
+): Map<String, List<String>> {
+    if (questions.isEmpty()) return selection
+    val next = selection.toMutableMap()
+    questions.forEach { question ->
+        val key = busApprovalSelectionKey(itemKey, question.id)
+        if (key !in next && !question.multiSelect) {
+            next[key] = question.options.firstOrNull()?.first?.let { listOf(it) }.orEmpty()
+        }
+    }
+    return next
+}
+
+/** 只要有一道题没有选项，整张提问卡就走会话输入框直接回复 */
+internal fun busApprovalRequiresDirectReply(item: BusApprovalItem): Boolean =
+    item.replyOnly && (item.questions.isEmpty() || item.questions.any { it.options.isEmpty() })
+
+/**
+ * 所有可选题都完成后才允许提交
+ *
+ * 无选项题走直接回复，不参与勾选门槛；完全没有问题的旧请求仍走会话输入框
+ */
 internal fun busApprovalHasSelection(
     item: BusApprovalItem,
     selection: Map<String, List<String>>,
-): Boolean = busApprovalAnswers(item, selection).isNotEmpty()
+): Boolean {
+    if (busApprovalRequiresDirectReply(item)) return true
+    val selectable = item.questions.filter { it.options.isNotEmpty() }
+    return selectable.isNotEmpty() && selectable.all { question ->
+        busApprovalNormalizeLabels(
+            question,
+            selection[busApprovalSelectionKey(item.key, question.id)].orEmpty(),
+        ).isNotEmpty()
+    }
+}
 
 /**
  * 组装 `approve.answers`：`questionId` -> 选中的 label 列表
@@ -212,7 +467,7 @@ internal fun busApprovalAnswers(
  */
 internal fun busApprovalQuickSend(item: BusApprovalItem): Boolean {
     val question = item.questions.singleOrNull() ?: return false
-    return item.replyOnly && !question.multiSelect
+    return item.replyOnly && !question.multiSelect && question.options.isNotEmpty()
 }
 
 /** 主操作按钮文案：回复类是「发送回复」，其余是「批准」。 */

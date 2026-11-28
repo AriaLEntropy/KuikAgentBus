@@ -2,12 +2,13 @@ package com.kuikagentbus.ui.chat
 
 import com.kuikagentbus.data.message.DshMessage
 import com.kuikagentbus.data.message.DshMessageRole
-import kotlin.system.measureTimeMillis
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.time.TimeSource
+import kotlin.time.DurationUnit
 
 class BusToolGroupTest {
 
@@ -118,9 +119,9 @@ class BusToolGroupTest {
             if (index % 4 == 2 || index % 4 == 3) tool("t$index") else user("u$index")
         }
         var rows = emptyList<BusChatRow>()
-        val elapsed = measureTimeMillis {
-            repeat(10) { rows = busChatRows(messages) }
-        }
+        val started = TimeSource.Monotonic.markNow()
+        repeat(10) { rows = busChatRows(messages) }
+        val elapsed = started.elapsedNow().toLong(DurationUnit.MILLISECONDS)
         // 50 个工具组 + 100 个普通消息（每 4 条里 2 条 tool）。
         assertEquals(150, rows.size)
         assertTrue(elapsed < 2_000, "busChatRows(200) took ${elapsed}ms")

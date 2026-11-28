@@ -125,6 +125,82 @@ class BusCommandSenderTest {
     }
 
     @Test
+    fun approvalRetryPayloadMustMatchTheOriginalAnswers() {
+        val command = BusCommand(
+            id = "cmd-approve",
+            createdAt = "2026-10-30T01:02:03Z",
+            json = BusCommands.approve(
+                commandId = "cmd-approve",
+                createdAt = "2026-10-30T01:02:03Z",
+                agentId = "agent-1",
+                taskId = "task-1",
+                requestId = "request-1",
+                allow = true,
+                answers = mapOf("scope" to listOf("只这一次")),
+            ),
+        )
+        val sameAnswers: (String, String) -> String = { id, createdAt ->
+            BusCommands.approve(
+                commandId = id,
+                createdAt = createdAt,
+                agentId = "agent-1",
+                taskId = "task-1",
+                requestId = "request-1",
+                allow = true,
+                answers = mapOf("scope" to listOf("只这一次")),
+            )
+        }
+        val changedAnswers: (String, String) -> String = { id, createdAt ->
+            BusCommands.approve(
+                commandId = id,
+                createdAt = createdAt,
+                agentId = "agent-1",
+                taskId = "task-1",
+                requestId = "request-1",
+                allow = true,
+                answers = mapOf("scope" to listOf("以后都允许")),
+            )
+        }
+
+        assertTrue(busCommandMatchesRetryPayload(command, sameAnswers))
+        assertFalse(busCommandMatchesRetryPayload(command, changedAnswers))
+    }
+
+    @Test
+    fun changedApprovalGetsNewIdentityOnlyAfterDefinitiveClientRejection() {
+        val command = BusCommand("cmd-approve", "1", "allow")
+        val changed: (String, String) -> String = { _, _ -> "deny" }
+        val same: (String, String) -> String = { _, _ -> "allow" }
+
+        assertEquals(
+            BusRetryCommandDecision.Reuse,
+            busRetryCommandDecision(BusRetryCommand(command, BusSendResult.Unconfirmed()), true, same),
+        )
+        assertEquals(
+            BusRetryCommandDecision.Replace,
+            busRetryCommandDecision(
+                BusRetryCommand(command, BusSendResult.Failed(400, "bad_request", "发送失败")),
+                true,
+                changed,
+            ),
+        )
+        for (status in listOf(0, 500)) {
+            assertEquals(
+                BusRetryCommandDecision.Reject,
+                busRetryCommandDecision(
+                    BusRetryCommand(command, BusSendResult.Failed(status, "", "发送失败")),
+                    true,
+                    changed,
+                ),
+            )
+        }
+        assertEquals(
+            BusRetryCommandDecision.Reject,
+            busRetryCommandDecision(BusRetryCommand(command, BusSendResult.Unconfirmed()), true, changed),
+        )
+    }
+
+    @Test
     fun networkFailureReturnsImmediatelyWithoutEnteringWaiting() {
         val clock = FakeClock()
         val transport = FakeTransport(clock, ack = BusCommandAck(0, "offline"))

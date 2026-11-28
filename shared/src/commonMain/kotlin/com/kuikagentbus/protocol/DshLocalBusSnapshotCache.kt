@@ -18,6 +18,7 @@ class DshLocalBusSnapshotCache(private val store: DshLocalStore) : BusSnapshotCa
     fun clearHost(hostId: String) {
         if (hostId.isBlank()) return
         store.clearBusCache(BusCacheScope.bus(hostId))
+        store.clearBusCache(BusCacheScope.hiddenTasks(hostId))
         store.clearScope(BusCacheScope.relay(hostId))
     }
 }

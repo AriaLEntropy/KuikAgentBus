@@ -3,6 +3,11 @@ package com.kuikagentbus.ui.chat
 import com.kuikagentbus.data.message.DshMessage
 import com.kuikagentbus.data.message.DshMessageAttachment
 import com.kuikagentbus.data.message.DshMessageFileRef
+import com.kuikagentbus.ui.home.BusApprovalItem
+import com.kuikagentbus.ui.home.BusApprovalPhase
+import com.kuikagentbus.ui.home.BusApprovalRequestState
+import com.kuikagentbus.ui.home.BusHomeModelOption
+import com.kuikagentbus.ui.home.effortLabel as busHomeEffortLabel
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -15,6 +20,18 @@ import kotlinx.serialization.json.contentOrNull
  * 全部是「输入 -> 输出」的函数，不碰 Kuikly、不持有状态，页面与单测共用，
  * 避免同一套文案在输入条、浮层和消息流里各写一遍
  */
+
+/** FR-6.1：离线缓存提示优先于在线但超过 15 秒的未更新提示 */
+internal enum class BusChatHistoryNotice { NONE, OFFLINE_CACHE, STALE }
+
+internal fun busChatHistoryNotice(
+    computerOnline: Boolean,
+    recordsStale: Boolean,
+): BusChatHistoryNotice = when {
+    !computerOnline -> BusChatHistoryNotice.OFFLINE_CACHE
+    recordsStale -> BusChatHistoryNotice.STALE
+    else -> BusChatHistoryNotice.NONE
+}
 
 /** 正文分块：一段、一个小标题、一组项目符号、一组有序步骤或一段代码 */
 internal sealed class BusChatBlock {
@@ -130,15 +147,109 @@ internal fun busChatPlainInline(text: String): String {
         .replace("__", "")
         .replace("~~", "")
         .replace("`", "")
-    val link = Regex("\\[([^\\]]+)]\\(([^)]+)\\)")
+    val link = Regex("\\[([^\\]]+)\\]\\(([^)]+)\\)")
     out = link.replace(out) { it.groupValues[1] }
     return out.trim()
+}
+
+/** FR-7.3：连接器没有上报模型时，聊天与新建任务都不显示模型入口 */
+internal fun busChatModelSelectionAvailable(models: List<BusHomeModelOption>): Boolean = models.isNotEmpty()
+
+internal data class BusChatModelSelection(
+    val id: String,
+    val effort: String,
+)
+
+internal data class BusChatStagedSelection(
+    val modelId: String,
+    val effort: String,
+    val autoApprove: Boolean?,
+)
+
+/** 旧回执只能清理它提交时的那组选择，不能抹掉用户在途期间的新选择 */
+internal fun busChatCanClearStaged(
+    submitted: BusChatStagedSelection,
+    current: BusChatStagedSelection,
+): Boolean = submitted == current
+
+/** 电脑拒绝模型时只回退仍停在同一模型的标签；自动批准等无关选择保留 */
+internal fun busChatCanClearRejectedModel(
+    submitted: BusChatStagedSelection,
+    current: BusChatStagedSelection,
+): Boolean = submitted.modelId == current.modelId
+
+/** 同一运行轮次内的停止重试复用身份，新一轮停止必须是新命令 */
+internal fun busChatInterruptRetryKey(agentId: String, taskId: String, runningRound: Long): String =
+    listOf("interrupt", agentId, taskId, runningRound).joinToString("|")
+
+/** 只有任务从非运行态进入 running 才算新一轮，普通快照刷新不换停止命令身份 */
+internal fun busChatRunningRound(previousStatus: String, nextStatus: String, currentRound: Long): Long =
+    if (nextStatus == "running" && previousStatus != "running") currentRound + 1L else currentRound
+
+internal data class BusChatModelRefresh(
+    val models: List<BusHomeModelOption>,
+    val available: Boolean,
+    val selection: BusChatModelSelection,
+)
+
+/** null 表示暂时没有实时模型快照，不能据此清掉上一次仍有效的选择 */
+internal fun busChatModelRefresh(
+    known: List<BusHomeModelOption>,
+    incoming: List<BusHomeModelOption>?,
+    selectedId: String,
+    selectedEffort: String,
+): BusChatModelRefresh {
+    if (incoming == null) {
+        return BusChatModelRefresh(
+            models = known,
+            available = busChatModelSelectionAvailable(known),
+            selection = BusChatModelSelection(selectedId, selectedEffort),
+        )
+    }
+    return BusChatModelRefresh(
+        models = incoming,
+        available = busChatModelSelectionAvailable(incoming),
+        selection = busChatModelSelection(incoming, selectedId, selectedEffort),
+    )
+}
+
+/** 实时模型列表刷新时保留仍有效的选择，否则回落到第一项 */
+internal fun busChatModelSelection(
+    models: List<BusHomeModelOption>,
+    selectedId: String,
+    selectedEffort: String,
+): BusChatModelSelection {
+    val selected = models.firstOrNull { it.id == selectedId }
+    if (selected != null) {
+        val effort = when {
+            selected.efforts.isEmpty() -> ""
+            selectedEffort in selected.efforts -> selectedEffort
+            else -> selected.fallbackEffort()
+        }
+        return BusChatModelSelection(selected.id, effort)
+    }
+    val first = models.firstOrNull()
+    return BusChatModelSelection(first?.id.orEmpty(), first?.fallbackEffort().orEmpty())
+}
+
+private fun BusHomeModelOption.fallbackEffort(): String =
+    defaultEffort.takeIf { it in efforts } ?: efforts.firstOrNull().orEmpty()
+
+/** 换模型时先采用新模型默认强度，旧强度只在新模型没有有效默认值时兜底 */
+internal fun busChatModelEffortSelection(
+    model: BusHomeModelOption,
+    currentEffort: String,
+): String = when {
+    model.efforts.isEmpty() -> ""
+    model.defaultEffort in model.efforts -> model.defaultEffort
+    model.efforts.any { it == currentEffort } -> currentEffort
+    else -> model.efforts.first()
 }
 
 /**
  * 模型芯片文案：只显示后缀 + 强度
  *
- * `DeepSeek-V4-Flash` → `V4-Flash · High`；没有连字符时保留原名
+ * `DeepSeek-V4-Flash` → `V4-Flash · 高`；没有连字符时保留原名
  * 强度缺省只显示模型名，空数据回落 `默认模型`
  */
 internal fun busChatModelChipLabel(
@@ -180,22 +291,27 @@ internal fun busChatAgentSubtitle(source: String): String {
     }
 }
 
-/** 推理等级：已知档位用设计稿的写法，未知档位只把首字母抬高 */
+/** 聊天页只展示仍可操作的请求，成功、电脑先处理与失效都收起 */
+internal fun busChatApprovalCardVisible(
+    requestId: String?,
+    state: BusApprovalRequestState,
+): Boolean = requestId?.isNotBlank() == true &&
+    state.key.isNotBlank() &&
+    !(state.phase == BusApprovalPhase.Submitting && state.missingFromLiveSnapshot) &&
+    state.phase in setOf(
+        BusApprovalPhase.Pending,
+        BusApprovalPhase.Submitting,
+        BusApprovalPhase.Failed,
+    )
+
+/** 推理等级：认识协议里的档位就翻译，未知档位原样显示 */
 internal fun busChatEffortLabel(effort: String): String {
     val value = effort.trim()
     if (value.isEmpty()) return ""
-    return when (value.lowercase()) {
-        "minimal" -> "Minimal"
-        "low" -> "Low"
-        "medium" -> "Medium"
-        "high" -> "High"
-        "xhigh" -> "XHigh"
-        "max" -> "Max"
-        else -> value.replaceFirstChar { it.uppercaseChar() }
-    }
+    return busHomeEffortLabel(value.lowercase()).ifBlank { value }
 }
 
-/** 工具组折叠头：查看 N 个步骤，写入/编辑按 toolName 与正文里的关键词归类 */
+/** 工具组折叠头：查看 N 次工具调用，写入/编辑按 toolName 与正文里的关键词归类 */
 internal fun busChatToolSummary(tools: List<DshMessage>): String {
     val steps = tools.size
     val writes = tools.count { busChatToolMatches(it, "write", "create", "写入", "新建") }
@@ -204,17 +320,17 @@ internal fun busChatToolSummary(tools: List<DshMessage>): String {
             busChatToolMatches(it, "edit", "replace", "patch", "编辑", "修改")
     }
     return buildString {
-        append("查看 $steps 个步骤")
+        append("查看 ${busToolGroupLabel(steps)}")
         if (writes > 0) append("，写入 $writes 个文件")
         if (edits > 0) append("，编辑 $edits 个文件")
     }
 }
 
-/** 折叠态那句「查看 N 个步骤」，展开态换成「收起 N 个步骤」；补充段不动 */
+/** 折叠态那句「查看 N 次工具调用」，展开态换成「收起 N 次工具调用」；补充段不动 */
 internal fun busChatToolSummaryHead(head: String, expanded: Boolean): String =
     if (expanded) head.replace("查看", "收起") else head
 
-/** 工具组摘要拆成两段：13/600 的「查看 N 个步骤」+ 12.5/400 的写入/编辑补充 */
+/** 工具组摘要拆成两段：13/600 的「查看 N 次工具调用」+ 12.5/400 的写入/编辑补充 */
 internal data class BusChatToolSummaryParts(val head: String, val tail: String)
 
 internal fun busChatToolSummaryParts(tools: List<DshMessage>): BusChatToolSummaryParts {
@@ -284,6 +400,25 @@ internal fun busChatApprovalTitle(kind: String, summary: String): String {
     return if (kind == "input") "需要回复：$detail" else "需要批准：$detail"
 }
 
+/** 聊天审批卡复用首页的选项与状态机；key 仍按任务和请求隔离 */
+internal fun busChatApprovalItem(taskId: String, request: BusChatPendingRequest): BusApprovalItem =
+    BusApprovalItem(
+        key = busChatApprovalKey(taskId, request.requestId),
+        taskId = taskId,
+        requestId = request.requestId,
+        kind = request.kind,
+        title = busChatApprovalTitle(request.kind, request.summary),
+        project = "",
+        agentName = "",
+        time = "",
+        summary = request.summary,
+        detail = request.detail,
+        questions = request.questions,
+        replyOnly = request.kind == "input",
+    )
+
+internal fun busChatApprovalKey(taskId: String, requestId: String): String = "$taskId|$requestId"
+
 /** 审批卡代码井：最多两行，空行丢弃 */
 internal fun busChatApprovalCodeLines(detail: String, max: Int = 2): List<String> {
     if (detail.isBlank()) return emptyList()
@@ -324,20 +459,24 @@ internal fun busChatRowGap(previous: BusChatRow?, current: BusChatRow): Float {
 internal const val BUS_CHAT_PLACEHOLDER_IDLE = "给智能体发消息"
 internal const val BUS_CHAT_PLACEHOLDER_RUNNING = "等待任务同步完成…"
 
-/**
- * 「从列表移除」的本机隐藏集合
- *
- * FR-5.6 只要求从本机列表拿掉，不删电脑上的会话；这里只保留到进程结束，
- * 快照刷新回来也不会重新冒出来，重启 app 后恢复
- */
-internal object BusChatLocalHidden {
-    private val ids = mutableSetOf<String>()
+/** FR-5.6：详情页交给首页展示的一次本机移除动作 */
+internal data class BusChatRemoveUndoAction(
+    val hostId: String,
+    val agentId: String,
+    val taskId: String,
+    val updatedAt: String,
+)
 
-    fun hide(taskId: String) {
-        if (taskId.isNotBlank()) ids += taskId
+/** 只传页面间的待撤销动作；隐藏基线仍由 BusLocalHiddenTasks 持久化 */
+internal object BusChatRemoveUndo {
+    private var pending: BusChatRemoveUndoAction? = null
+
+    fun offer(action: BusChatRemoveUndoAction) {
+        if (action.hostId.isBlank() || action.agentId.isBlank() || action.taskId.isBlank()) return
+        pending = action
     }
 
-    fun isHidden(taskId: String): Boolean = taskId.isNotBlank() && taskId in ids
+    fun consume(): BusChatRemoveUndoAction? = pending.also { pending = null }
 }
 
 /**

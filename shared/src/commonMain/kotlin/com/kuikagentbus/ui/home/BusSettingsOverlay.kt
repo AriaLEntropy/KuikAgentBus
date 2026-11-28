@@ -10,6 +10,7 @@ import com.tencent.kuikly.core.base.BoxShadow
 import com.tencent.kuikly.core.base.Color
 import com.tencent.kuikly.core.base.ViewContainer
 import com.tencent.kuikly.core.base.attr.ImageUri
+import com.tencent.kuikly.core.directives.vif
 import com.tencent.kuikly.core.layout.FlexPositionType
 import com.tencent.kuikly.core.views.Image
 import com.tencent.kuikly.core.views.Modal
@@ -60,6 +61,9 @@ internal fun ViewContainer<*, *>.BusSettingsOverlay(
     onRemovePhone: (BusSettingsPhone) -> Unit,
     onRevokeGroup: () -> Unit,
     onPickTheme: () -> Unit,
+    onOpenLicenses: () -> Unit,
+    showLicenses: () -> Boolean,
+    onCloseLicenses: () -> Unit,
 ) {
     // 不要用 Modal(inWindow=true)：主题选择器本身是 in-window Modal，
     // 两层原生窗口会导致选项点击命中错位。设置页用页面内全屏覆盖层即可
@@ -269,6 +273,13 @@ internal fun ViewContainer<*, *>.BusSettingsOverlay(
                     showChevron = false,
                 )
                 DshSettingsRow(
+                    icon = "shield.svg",
+                    title = "开源许可",
+                    value = { "上游版权与许可证" },
+                    onClick = onOpenLicenses,
+                    colors = colors,
+                )
+                DshSettingsRow(
                     icon = "computer.svg",
                     title = "平台",
                     value = { platformLabel(computers.firstOrNull()?.platform.orEmpty()) },
@@ -279,6 +290,86 @@ internal fun ViewContainer<*, *>.BusSettingsOverlay(
                 )
             }
             View { attr { height(maxOf(24f, pagerData.safeAreaInsets.bottom)) } }
+        }
+        vif({ showLicenses() }) {
+            BusLicensesOverlay(
+                statusBarHeight = statusBarHeight,
+                pageWidth = pageWidth,
+                colors = colors,
+                onClose = onCloseLicenses,
+            )
+        }
+    }
+}
+
+/** FR-12.6：只在此页面展示上游名称与声明原文 */
+private fun ViewContainer<*, *>.BusLicensesOverlay(
+    statusBarHeight: Float,
+    pageWidth: Float,
+    colors: () -> DshColorTokens,
+    onClose: () -> Unit,
+) {
+    View {
+        attr {
+            absolutePositionAllZero()
+            backgroundColor(colors().bgCanvas)
+        }
+        View {
+            attr {
+                height(statusBarHeight + 52f)
+                paddingTop(statusBarHeight)
+                flexDirectionRow()
+                alignItemsCenter()
+                paddingLeft(busHomePx(16f))
+                paddingRight(busHomePx(12f))
+                backgroundColor(colors().bgCanvas)
+            }
+            View {
+                attr {
+                    size(busHomePx(40f), busHomePx(40f))
+                    borderRadius(busHomePx(20f))
+                    backgroundColor(colors().bgModulePlatform)
+                    alignItemsCenter()
+                    justifyContentCenter()
+                }
+                event { click { onClose() } }
+                Image {
+                    attr {
+                        src(ImageUri.commonAssets("chevron-left.svg"))
+                        size(busHomePx(20f), busHomePx(20f))
+                        tintColor(colors().labelPrimary)
+                    }
+                }
+            }
+            View { attr { flex(1f); flexDirectionRow(); justifyContentCenter() } }
+            Text {
+                attr {
+                    text("开源许可")
+                    fontSize(busHomePx(17f))
+                    fontWeightBold()
+                    color(colors().labelPrimary)
+                }
+            }
+            View { attr { flex(1f) } }
+        }
+        Scroller {
+            attr {
+                flex(1f)
+                width(pageWidth)
+                backgroundColor(colors().bgCanvas)
+            }
+            Text {
+                attr {
+                    text(busOpenSourceNotices)
+                    fontSize(busHomePx(11f))
+                    lineHeight(busHomePx(17f))
+                    color(colors().labelSecondary)
+                    marginLeft(busHomePx(20f))
+                    marginRight(busHomePx(20f))
+                    marginTop(busHomePx(12f))
+                    marginBottom(busHomePx(40f))
+                }
+            }
         }
     }
 }

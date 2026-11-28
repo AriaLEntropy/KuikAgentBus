@@ -133,12 +133,13 @@ internal fun ViewContainer<*, *>.BusNewTaskSheet(
                     placeholder = "描述任务，例如：修复登录页的布局问题",
                     modelLabel = modelLabel,
                     modelEnabled = modelEnabled,
+                    showModel = modelEnabled,
                     onPromptChange = onPromptChange,
                     onModelClick = onModelClick,
                     colors = { colors },
                     onKeyboardHeightChange = onKeyboardHeightChange,
                 )
-                vif({ modelListVisible() }) {
+                vif({ modelEnabled() && modelListVisible() }) {
                     NewTaskModelList(
                         agentName = agentName(),
                         models = modelOptions(),

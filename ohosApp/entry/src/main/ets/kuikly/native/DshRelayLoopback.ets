@@ -78,6 +78,7 @@ class ClientConn {
 export class DshRelayLoopbackServer {
   private readonly token: string;
   private readonly sendInner: SendInner;
+  private readonly onHttpResult: ((status: number, path: string, final: boolean) => void) | null;
   private server: socket.TCPSocketServer | null = null;
   port: number = 0;
   private stopped: boolean = false;
@@ -86,9 +87,14 @@ export class DshRelayLoopbackServer {
   private readonly waiters: Map<string, Waiter> = new Map();
   private readonly sockets: Map<string, ClientConn> = new Map();
 
-  constructor(token: string, sendInner: SendInner) {
+  constructor(
+    token: string,
+    sendInner: SendInner,
+    onHttpResult: ((status: number, path: string, final: boolean) => void) | null = null,
+  ) {
     this.token = token;
     this.sendInner = sendInner;
+    this.onHttpResult = onHttpResult;
   }
 
   async start(): Promise<number> {
@@ -287,6 +293,7 @@ export class DshRelayLoopbackServer {
     this.sendInner('http_req', payload, channel);
     try {
       let headerWritten = false;
+      let responseStatus = 200;
       while (true) {
         const part = await waiter.poll(120000);
         if (!part) {
@@ -294,6 +301,8 @@ export class DshRelayLoopbackServer {
         }
         if (!headerWritten) {
           const status = jsonNumber(part, 'status', 200);
+          responseStatus = status;
+          this.onHttpResult?.(status, path, false);
           await this.sendRaw(conn, `HTTP/1.1 ${status} OK\r\n`);
           await this.sendRaw(conn, 'Transfer-Encoding: chunked\r\nConnection: close\r\n');
           const responseHeaders = jsonObject(part, 'headers');
@@ -316,6 +325,7 @@ export class DshRelayLoopbackServer {
           await this.sendRaw(conn, '\r\n');
         }
         if (jsonBool(part, 'final')) {
+          this.onHttpResult?.(responseStatus, path, true);
           await this.sendRaw(conn, '0\r\n\r\n');
           break;
         }
