@@ -19,13 +19,13 @@ import com.tencent.kuikly.core.views.Image
 import com.tencent.kuikly.core.views.Text
 import com.tencent.kuikly.core.views.View
 
-internal enum class PagedGuideVisual {
+enum class PagedGuideVisual {
     CONNECT,
     AGENT,
     APPROVAL,
 }
 
-internal data class PagedGuidePage(
+data class PagedGuidePage(
     val id: String,
     val kicker: String,
     val title: String,
@@ -33,8 +33,8 @@ internal data class PagedGuidePage(
     val visual: PagedGuideVisual,
 )
 
-internal class PagedGuideController {
-    internal var rowRef: ViewRef<DivView>? = null
+class PagedGuideController {
+    var rowRef: ViewRef<DivView>? = null
     internal var a11yRef: ViewRef<DivView>? = null
     internal var pageCount = 1
     internal var pageWidth = 0f
@@ -64,7 +64,7 @@ internal class PagedGuideController {
     }
 }
 
-internal fun pagedGuideAnnouncement(pages: List<PagedGuidePage>, index: Int): String {
+fun pagedGuideAnnouncement(pages: List<PagedGuidePage>, index: Int): String {
     val page = pages.getOrNull(index) ?: return ""
     val title = page.title.replace("\n", "，")
     val body = page.body.replace("\n", "")
@@ -82,7 +82,7 @@ private val PagedGuideBorder = Color(0xFFE7E2F0)
 private val PagedGuidePrimary = Color(0xFF26222D)
 private val PagedGuideIndicator = Color(0xFFC9C2D8)
 
-internal fun ViewContainer<*, *>.PagedGuideOverlay(
+fun ViewContainer<*, *>.PagedGuideOverlay(
     pages: List<PagedGuidePage>,
     currentIndex: () -> Int,
     revision: () -> Int,

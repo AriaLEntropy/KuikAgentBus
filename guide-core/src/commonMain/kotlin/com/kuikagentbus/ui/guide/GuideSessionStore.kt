@@ -1,12 +1,12 @@
 package com.kuikagentbus.ui.guide
 
-internal interface GuideSessionSource {
+interface GuideSessionSource {
     val session: GuideSession
     fun dispatch(event: GuideEvent)
     fun observe(onChanged: (GuideSession) -> Unit): () -> Unit
 }
 
-internal object GuideSessionStore : GuideSessionSource {
+object GuideSessionStore : GuideSessionSource {
     override var session: GuideSession = GuideSession()
         private set
 

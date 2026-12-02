@@ -1,12 +1,12 @@
 package com.kuikagentbus.ui.guide
 
-internal enum class GuideProgressStatus {
+enum class GuideProgressStatus {
     IN_PROGRESS,
     COMPLETED,
     SKIPPED,
 }
 
-internal data class GuideProgress(
+data class GuideProgress(
     val sessionId: String,
     val specVersion: Int,
     val lastStepIndex: Int,
@@ -14,13 +14,13 @@ internal data class GuideProgress(
     val updatedAt: Long,
 )
 
-internal interface GuideProgressStorage {
+interface GuideProgressStorage {
     fun load(sessionId: String): GuideProgress?
     fun save(progress: GuideProgress)
     fun clear(sessionId: String)
 }
 
-internal class GuideProgressRecorder(
+class GuideProgressRecorder(
     private val storage: GuideProgressStorage,
     private val specVersion: Int,
     private val now: () -> Long,

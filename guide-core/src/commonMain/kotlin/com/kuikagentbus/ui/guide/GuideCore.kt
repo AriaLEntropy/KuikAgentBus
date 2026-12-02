@@ -1,17 +1,17 @@
 package com.kuikagentbus.ui.guide
 
-internal enum class GuideFailure { TargetTimeout, TargetLost }
+enum class GuideFailure { TargetTimeout, TargetLost }
 
-internal enum class GuideMode { SPOTLIGHT, PAGED }
+enum class GuideMode { SPOTLIGHT, PAGED }
 
-internal data class GuideStep(
+data class GuideStep(
     val id: String,
     val targetId: String,
     val pageScope: String,
     val mode: GuideMode = GuideMode.SPOTLIGHT,
 )
 
-internal sealed interface GuideState {
+sealed interface GuideState {
     data object Idle : GuideState
     data class Active(val stepIndex: Int, val generation: Long) : GuideState
     data object Completed : GuideState
@@ -19,7 +19,7 @@ internal sealed interface GuideState {
     data class Failed(val reason: GuideFailure) : GuideState
 }
 
-internal sealed interface GuideEvent {
+sealed interface GuideEvent {
     data class Start(
         val sessionId: String,
         val steps: List<GuideStep>,
@@ -53,7 +53,7 @@ internal sealed interface GuideEvent {
     ) : GuideEvent
 }
 
-internal class GuideSession {
+class GuideSession {
     var state: GuideState = GuideState.Idle
         private set
     var sessionId: String = ""

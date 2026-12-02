@@ -63,6 +63,7 @@ kotlin {
                 api(project(":core:platform"))
                 api(project(":core:log"))
                 api(project(":core:data"))
+                api(project(":guide-kuikly"))
                 implementation("com.tencent.kuikly-open:core:${Version.getKuiklyVersion()}")
                 implementation("com.tencent.kuikly-open:core-annotations:${Version.getKuiklyVersion()}")
                 implementation("com.tencent.kuiklybase:KuiklyMarkdown:1.0.6-2.1.21")

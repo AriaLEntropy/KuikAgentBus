@@ -1,6 +1,6 @@
 package com.kuikagentbus.ui.guide
 
-internal data class GuideFrame(
+data class GuideFrame(
     val x: Float,
     val y: Float,
     val width: Float,
@@ -11,18 +11,18 @@ internal data class GuideFrame(
     val area: Float get() = width * height
 }
 
-internal data class GuideHole(
+data class GuideHole(
     val frame: GuideFrame,
     val shape: GuideHoleShape,
     val padding: Float,
 )
 
-internal sealed interface GuideHoleShape {
+sealed interface GuideHoleShape {
     data class Circle(val padding: Float) : GuideHoleShape
     data class RoundedRect(val radius: Float, val padding: Float) : GuideHoleShape
 }
 
-internal data class GuideRegions(
+data class GuideRegions(
     val top: GuideFrame?,
     val bottom: GuideFrame?,
     val left: GuideFrame?,
@@ -33,9 +33,9 @@ internal data class GuideRegions(
             (left?.area ?: 0f) + (right?.area ?: 0f)
 }
 
-internal sealed interface GuideGeometryResult
+sealed interface GuideGeometryResult
 
-internal object GuideGeometry {
+object GuideGeometry {
     data class Valid(val hole: GuideFrame, val regions: GuideRegions) : GuideGeometryResult
     data object Invalid : GuideGeometryResult
 

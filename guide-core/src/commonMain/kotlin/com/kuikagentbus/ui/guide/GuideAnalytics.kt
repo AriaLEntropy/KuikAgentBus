@@ -1,6 +1,6 @@
 package com.kuikagentbus.ui.guide
 
-internal data class GuideAnalyticsEvent(
+data class GuideAnalyticsEvent(
     val name: String,
     val sessionId: String,
     val stepId: String = "",
@@ -9,7 +9,7 @@ internal data class GuideAnalyticsEvent(
     val reason: String = "",
 )
 
-internal fun interface GuideAnalyticsSink {
+fun interface GuideAnalyticsSink {
     fun track(event: GuideAnalyticsEvent)
 }
 
@@ -17,7 +17,7 @@ internal fun interface GuideAnalyticsSink {
  * 把统一会话的状态变化翻译成埋点事件；只在状态真正变化时上报。
  * 恢复由调用方显式传入 restored，避免把普通进入记成恢复。
  */
-internal class GuideAnalyticsRecorder(
+class GuideAnalyticsRecorder(
     private val sink: GuideAnalyticsSink,
 ) {
     private var sessionId = ""

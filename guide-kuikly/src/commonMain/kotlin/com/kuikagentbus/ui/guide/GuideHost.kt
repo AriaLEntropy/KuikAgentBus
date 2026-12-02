@@ -4,7 +4,7 @@ import com.tencent.kuikly.core.base.ViewRef
 import com.tencent.kuikly.core.layout.Frame
 import com.tencent.kuikly.core.timer.setTimeout
 
-internal class GuideHost(
+class GuideHost(
     private val pagerId: String,
     private val pageScope: String,
     private val page: () -> GuideFrame,

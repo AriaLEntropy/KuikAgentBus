@@ -4,7 +4,7 @@ import com.tencent.kuikly.core.base.ViewContainer
 import com.tencent.kuikly.core.directives.vbind
 import com.tencent.kuikly.core.views.View
 
-internal data class GuideContent(
+data class GuideContent(
     val title: String,
     val body: String,
     val primaryLabel: String,
@@ -16,7 +16,7 @@ internal data class GuideContent(
 /**
  * 引导覆盖层只重建自己的子树，洞动态变化时同时刷新命中区域与 Canvas
  */
-internal fun ViewContainer<*, *>.GuideOverlay(
+fun ViewContainer<*, *>.GuideOverlay(
     content: GuideContent,
     page: GuideFrame,
     hole: GuideHole?,
