@@ -5,7 +5,6 @@ import com.kuikagentbus.ui.guide.GuideProgress
 import com.kuikagentbus.ui.guide.GuideProgressStatus
 import com.kuikagentbus.ui.guide.GuideStep
 import com.kuikagentbus.ui.guide.PagedGuidePage
-import com.kuikagentbus.ui.guide.PagedGuideVisual
 
 internal object AgentBusPagedGuide {
     const val SESSION_ID = "agentbus.paged.v1"
@@ -17,21 +16,21 @@ internal object AgentBusPagedGuide {
             kicker = "01 / 03",
             title = "先连接电脑\n再开始派任务",
             body = "在电脑上启动 AgentBus Host，\n手机扫码即可连接。",
-            visual = PagedGuideVisual.CONNECT,
+            visual = { AgentBusPagedConnectVisual() },
         ),
         PagedGuidePage(
             id = "paged.pickAgent",
             kicker = "02 / 03",
             title = "选一个 Agent\n把任务交给它",
             body = "在首页选择 Agent，\n描述你想完成的事。",
-            visual = PagedGuideVisual.AGENT,
+            visual = { AgentBusPagedAgentVisual() },
         ),
         PagedGuidePage(
             id = "paged.approve",
             kicker = "03 / 03",
             title = "重要操作\n由你最后确认",
             body = "Agent 需要执行命令时，\n会在对话里请求批准。",
-            visual = PagedGuideVisual.APPROVAL,
+            visual = { AgentBusPagedApprovalVisual() },
         ),
     )
 

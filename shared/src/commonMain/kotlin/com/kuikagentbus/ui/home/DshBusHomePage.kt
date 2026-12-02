@@ -67,7 +67,7 @@ import com.kuikagentbus.ui.guide.PagedGuideController
 import com.kuikagentbus.ui.guide.PagedGuideOverlay
 import com.kuikagentbus.ui.guide.pagedGuideAnnouncement
 import com.kuikagentbus.ui.guide.agentbus.AgentBusGuideEvent
-import com.kuikagentbus.ui.guide.agentbus.AgentBusGuideProgressStorage
+import com.kuikagentbus.ui.guide.GuidePreferencesStorage
 import com.kuikagentbus.ui.guide.agentbus.AgentBusGuideState
 import com.kuikagentbus.ui.guide.agentbus.AgentBusGuideStore
 import com.kuikagentbus.ui.guide.agentbus.AgentBusPagedGuide
@@ -1693,7 +1693,7 @@ internal class DshBusHomePage : BasePager() {
 
     private fun setupPagedGuideProgress() {
         val preferences = prefs() ?: return
-        val storage = AgentBusGuideProgressStorage(preferences)
+        val storage = GuidePreferencesStorage(preferences, keyPrefix = "bus_guide_progress_")
         pagedGuideProgressStorage = storage
         pagedGuideProgressRecorder = GuideProgressRecorder(
             storage = storage,

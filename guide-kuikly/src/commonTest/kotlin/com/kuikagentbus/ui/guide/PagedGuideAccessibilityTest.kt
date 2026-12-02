@@ -6,8 +6,8 @@ import kotlin.test.assertEquals
 class PagedGuideAccessibilityTest {
 
     private val pages = listOf(
-        PagedGuidePage("one", "01", "第一页\n标题", "正文第一行\n正文第二行", PagedGuideVisual.CONNECT),
-        PagedGuidePage("two", "02", "第二页", "正文", PagedGuideVisual.AGENT),
+        PagedGuidePage("one", "01", "第一页\n标题", "正文第一行\n正文第二行"),
+        PagedGuidePage("two", "02", "第二页", "正文"),
     )
 
     @Test

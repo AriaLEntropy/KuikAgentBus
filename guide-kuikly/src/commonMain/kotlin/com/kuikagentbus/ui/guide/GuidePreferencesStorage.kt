@@ -1,13 +1,12 @@
-package com.kuikagentbus.ui.guide.agentbus
+package com.kuikagentbus.ui.guide
 
-import com.kuikagentbus.ui.guide.GuideProgress
-import com.kuikagentbus.ui.guide.GuideProgressStatus
-import com.kuikagentbus.ui.guide.GuideProgressStorage
 import com.tencent.kuikly.core.module.SharedPreferencesModule
 import com.tencent.kuikly.core.nvi.serialization.json.JSONObject
 
-internal class AgentBusGuideProgressStorage(
+/** 引导进度的 SharedPreferences 适配；key 前缀由宿主决定，便于按业务隔离 */
+class GuidePreferencesStorage(
     private val prefs: SharedPreferencesModule,
+    private val keyPrefix: String = "guide_progress_",
 ) : GuideProgressStorage {
 
     override fun load(sessionId: String): GuideProgress? = runCatching {
@@ -26,10 +25,10 @@ internal class AgentBusGuideProgressStorage(
         }
     }
 
-    private fun key(sessionId: String): String = "bus_guide_progress_$sessionId"
+    private fun key(sessionId: String): String = "$keyPrefix$sessionId"
 }
 
-internal fun encodeGuideProgress(progress: GuideProgress): String = JSONObject().apply {
+fun encodeGuideProgress(progress: GuideProgress): String = JSONObject().apply {
     put("sessionId", progress.sessionId)
     put("specVersion", progress.specVersion)
     put("lastStepIndex", progress.lastStepIndex)
@@ -37,7 +36,7 @@ internal fun encodeGuideProgress(progress: GuideProgress): String = JSONObject()
     put("updatedAt", progress.updatedAt)
 }.toString()
 
-internal fun decodeGuideProgress(raw: String): GuideProgress? {
+fun decodeGuideProgress(raw: String): GuideProgress? {
     if (raw.isBlank()) return null
     val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
     val sessionId = json.optString("sessionId")

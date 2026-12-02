@@ -1,12 +1,10 @@
-package com.kuikagentbus.ui.guide.agentbus
+package com.kuikagentbus.ui.guide
 
-import com.kuikagentbus.ui.guide.GuideProgress
-import com.kuikagentbus.ui.guide.GuideProgressStatus
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
-class AgentBusGuideProgressCodecTest {
+class GuideProgressCodecTest {
 
     @Test
     fun progressSurvivesEncodeAndDecode() {
