@@ -21,13 +21,17 @@ import com.tencent.kuikly.core.directives.vbind
 import com.tencent.kuikly.core.directives.vforLazy
 import com.tencent.kuikly.core.directives.vif
 import com.tencent.kuikly.core.layout.FlexPositionType
+import com.tencent.kuikly.core.layout.Frame
 import com.tencent.kuikly.core.reactive.collection.ObservableList
 import com.tencent.kuikly.core.timer.setTimeout
 import com.tencent.kuikly.core.views.Image
 import com.tencent.kuikly.core.views.List
 import com.tencent.kuikly.core.views.ListView
 import com.tencent.kuikly.core.views.Text
+import com.tencent.kuikly.core.views.DivView
 import com.tencent.kuikly.core.views.View
+import com.tencent.kuikly.core.base.event.didDisappear
+import com.tencent.kuikly.core.base.event.layoutFrameDidChange
 
 /**
  * 首页各分区的构建函数（视觉基线：first-phase-ui.md §16 + 设计稿对照稿）
@@ -871,6 +875,9 @@ internal fun ViewContainer<*, *>.BusHomeListControls(
     agentAlert: () -> BusAgentAlert?,
     onSelectView: (String) -> Unit,
     onOpenAgentSheet: () -> Unit,
+    onAvatarRef: ((ViewRef<DivView>) -> Unit)? = null,
+    onAvatarLayoutChanged: ((Frame?) -> Unit)? = null,
+    onAvatarDisappeared: (() -> Unit)? = null,
 ) {
     View {
         attr {
@@ -931,6 +938,9 @@ internal fun ViewContainer<*, *>.BusHomeListControls(
                 palette = palette,
                 agentAlert = agentAlert,
                 onClick = onOpenAgentSheet,
+                onRef = onAvatarRef,
+                onLayoutChanged = onAvatarLayoutChanged,
+                onDisappeared = onAvatarDisappeared,
             )
         }
     }
@@ -1013,8 +1023,12 @@ private fun ViewContainer<*, *>.BusHomeAvatarStack(
     palette: BusHomePalette,
     agentAlert: () -> BusAgentAlert?,
     onClick: () -> Unit,
+    onRef: ((ViewRef<DivView>) -> Unit)? = null,
+    onLayoutChanged: ((Frame?) -> Unit)? = null,
+    onDisappeared: (() -> Unit)? = null,
 ) {
     View {
+        ref { viewRef -> onRef?.invoke(viewRef) }
         attr {
             height(BusHomeTokens.avatarSize)
             flexDirectionRow()
@@ -1022,7 +1036,11 @@ private fun ViewContainer<*, *>.BusHomeAvatarStack(
             // 设计稿只给左侧 8 的留白，用来顶住第一格的 -8 叠放位移
             paddingLeft(BusHomeSectionTokens.avatarStackPaddingLeft)
         }
-        event { click { onClick() } }
+        event {
+            click { onClick() }
+            layoutFrameDidChange { frame -> onLayoutChanged?.invoke(frame) }
+            didDisappear { onDisappeared?.invoke() }
+        }
         busHomeAvatarSlots(agents, selectedKeys).forEach { slot ->
             BusHomeAvatarSlotView(slot)
         }
@@ -1851,6 +1869,9 @@ internal fun ViewContainer<*, *>.BusHomeBottomBar(
     onSelectListView: () -> Unit,
     onSelectApprovalView: () -> Unit,
     onNewTask: () -> Unit,
+    onFabRef: ((ViewRef<DivView>) -> Unit)? = null,
+    onFabLayoutChanged: ((Frame?) -> Unit)? = null,
+    onFabDisappeared: (() -> Unit)? = null,
 ) {
     View {
         attr {
@@ -1861,7 +1882,8 @@ internal fun ViewContainer<*, *>.BusHomeBottomBar(
             width(barWidth)
             flexDirectionRow()
             alignItemsCenter()
-            opacity(if (hidden()) 0f else 1f)
+            // 用 visibility 而不是 opacity：透明节点仍会留在无障碍树里被 TalkBack 读到
+            visibility(!hidden())
             touchEnable(!hidden())
         }
         View { attr { flex(1f) } }
@@ -1903,6 +1925,7 @@ internal fun ViewContainer<*, *>.BusHomeBottomBar(
         }
         View { attr { flex(1f) } }
         View {
+            ref { viewRef -> onFabRef?.invoke(viewRef) }
             attr {
                 size(BusHomeTokens.fabSize, BusHomeTokens.fabSize)
                 borderRadius(BusHomeTokens.fabSize / 2f)
@@ -1928,6 +1951,8 @@ internal fun ViewContainer<*, *>.BusHomeBottomBar(
                 click {
                     if (fabEnabled) onNewTask()
                 }
+                layoutFrameDidChange { frame -> onFabLayoutChanged?.invoke(frame) }
+                didDisappear { onFabDisappeared?.invoke() }
             }
             Image {
                 attr {

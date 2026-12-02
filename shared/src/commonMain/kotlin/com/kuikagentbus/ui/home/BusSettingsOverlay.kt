@@ -61,6 +61,11 @@ internal fun ViewContainer<*, *>.BusSettingsOverlay(
     onRemovePhone: (BusSettingsPhone) -> Unit,
     onRevokeGroup: () -> Unit,
     onPickTheme: () -> Unit,
+    showGuideDebug: Boolean,
+    onStartGuide: () -> Unit,
+    pagedGuideProgressLabel: String,
+    onStartPagedGuide: () -> Unit,
+    onResetPagedGuide: () -> Unit,
     onOpenLicenses: () -> Unit,
     showLicenses: () -> Boolean,
     onCloseLicenses: () -> Unit,
@@ -231,8 +236,36 @@ internal fun ViewContainer<*, *>.BusSettingsOverlay(
                     value = themeModeLabel,
                     onClick = onPickTheme,
                     colors = colors,
-                    showDivider = false,
+                    showDivider = showGuideDebug,
                 )
+                if (showGuideDebug) {
+                    DshSettingsRow(
+                        icon = "agent-preset.svg",
+                        title = "新手引导调试",
+                        value = { "首页 → Mock 对话 → 新建任务" },
+                        onClick = onStartGuide,
+                        colors = colors,
+                        showDivider = true,
+                    )
+                    DshSettingsRow(
+                        icon = "personalize.svg",
+                        title = "整页引导调试",
+                        value = { pagedGuideProgressLabel },
+                        onClick = onStartPagedGuide,
+                        colors = colors,
+                        showDivider = true,
+                    )
+                    DshSettingsRow(
+                        icon = "delete.svg",
+                        title = "重置整页引导进度",
+                        value = { "清除本机记录" },
+                        onClick = onResetPagedGuide,
+                        colors = colors,
+                        danger = true,
+                        showChevron = false,
+                        showDivider = false,
+                    )
+                }
             }
 
             DshSettingsCardGroupTitle("Agents", colors = colors)

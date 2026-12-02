@@ -46,6 +46,30 @@ import com.kuikagentbus.ui.chat.BusChatRemoveUndoAction
 import com.kuikagentbus.ui.chat.busChatModelEffortSelection
 import com.kuikagentbus.ui.chat.busChatModelSelectionAvailable
 import com.kuikagentbus.ui.dshTopInset
+import com.kuikagentbus.ui.guide.GuideAnalyticsRecorder
+import com.kuikagentbus.ui.guide.GuideAnalyticsSink
+import com.kuikagentbus.ui.guide.GuideContent
+import com.kuikagentbus.ui.guide.GuideEvent
+import com.kuikagentbus.ui.guide.GuideFailure
+import com.kuikagentbus.ui.guide.GuideFrame
+import com.kuikagentbus.ui.guide.GuideHost
+import com.kuikagentbus.ui.guide.GuideHoleShape
+import com.kuikagentbus.ui.guide.GuideMode
+import com.kuikagentbus.ui.guide.GuideOverlay
+import com.kuikagentbus.ui.guide.GuideProgressRecorder
+import com.kuikagentbus.ui.guide.GuideProgressStatus
+import com.kuikagentbus.ui.guide.GuideProgressStorage
+import com.kuikagentbus.ui.guide.GuideSessionStore
+import com.kuikagentbus.ui.guide.GuideState
+import com.kuikagentbus.ui.guide.PagedGuideController
+import com.kuikagentbus.ui.guide.PagedGuideOverlay
+import com.kuikagentbus.ui.guide.pagedGuideAnnouncement
+import com.kuikagentbus.ui.guide.agentbus.AgentBusGuideEvent
+import com.kuikagentbus.ui.guide.agentbus.AgentBusGuideProgressStorage
+import com.kuikagentbus.ui.guide.agentbus.AgentBusGuideState
+import com.kuikagentbus.ui.guide.agentbus.AgentBusGuideStore
+import com.kuikagentbus.ui.guide.agentbus.AgentBusPagedGuide
+import com.kuikagentbus.ui.guide.agentbus.pagedGuideAutoStartIndex
 import com.kuikagentbus.ui.rendering.DshBottomSheet
 import com.kuikagentbus.ui.rendering.DshSheetDetent
 import com.kuikagentbus.ui.session.DshSessionConfirmDialog
@@ -72,6 +96,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import com.tencent.kuikly.core.views.Image
 import com.tencent.kuikly.core.views.Text
+import com.tencent.kuikly.core.views.DivView
 import com.tencent.kuikly.core.views.View
 import kotlinx.serialization.json.JsonElement
 
@@ -215,6 +240,23 @@ internal class DshBusHomePage : BasePager() {
     private var lastCachedSnapshot = ""
     private var projectsInitialized = false
     private var alive = true
+    private var guideHost: GuideHost? = null
+    private var unsubscribeGuide: (() -> Unit)? = null
+    private var unsubscribePagedGuide: (() -> Unit)? = null
+    private val pagedGuideController = PagedGuideController()
+    private var pagedGuideLastAnimatedIndex: Int? = null
+    private var pagedGuideProgressStorage: GuideProgressStorage? = null
+    private var pagedGuideProgressRecorder: GuideProgressRecorder? = null
+    private var pagedGuideAutoChecked = false
+    private var pagedGuideResumePending = false
+    private var pagedGuideAnalytics: GuideAnalyticsRecorder? = null
+    private var guideRevision by observable(0)
+    private var pagedGuideRevision by observable(0)
+    private var pagedGuideActive by observable(false)
+    private var guideAvatarRef: ViewRef<DivView>? = null
+    private var guideFabRef: ViewRef<DivView>? = null
+    private var guideDebugAvailable = false
+    private var guideToast by observable("")
 
     /** 首页的 startTask / removeProject 也走统一发送入口（16 KiB、同 id 重试、60 秒未确认）。 */
     private val commandSender: BusCommandSender by lazy {
@@ -1590,8 +1632,244 @@ internal class DshBusHomePage : BasePager() {
         else -> "$fallback（${result.status}）"
     }
 
+    private fun setupGuideHost() {
+        val spotlightHome = {
+            val state = AgentBusGuideStore.session.state
+            state is AgentBusGuideState.ShowingHomeAgent ||
+                state is AgentBusGuideState.ShowingHomeNewTask
+        }
+        guideHost = GuideHost(
+            pagerId = pagerId,
+            pageScope = "home",
+            page = { guidePageFrame() },
+            isOverlayVisible = spotlightHome,
+            isTargetVisible = spotlightHome,
+            onSkip = { AgentBusGuideStore.dispatch(AgentBusGuideEvent.Skip) },
+        ).apply {
+            onChanged = {
+                guideRevision++
+                val state = GuideSessionStore.session.state
+                if (state is GuideState.Failed) {
+                    guideToast = when (state.reason) {
+                        GuideFailure.TargetTimeout -> "引导目标没有出现，请重试"
+                        GuideFailure.TargetLost -> "引导目标已变化，请重试"
+                    }
+                    setTimeout(pagerId, 4_000) {
+                        if (alive) guideToast = ""
+                    }
+                }
+            }
+        }
+        unsubscribeGuide = AgentBusGuideStore.observe {
+            guideRevision++
+            guideHost?.refresh()
+        }
+    }
+
+    private fun startGuideDebug() {
+        if (!guideDebugAvailable) return
+        showSettings = false
+        AgentBusGuideStore.start("agentbus-guide-${currentTimeMillis()}")
+        guideRevision++
+    }
+
+    private fun setupPagedGuideProgress() {
+        val preferences = prefs() ?: return
+        val storage = AgentBusGuideProgressStorage(preferences)
+        pagedGuideProgressStorage = storage
+        pagedGuideProgressRecorder = GuideProgressRecorder(
+            storage = storage,
+            specVersion = AgentBusPagedGuide.SPEC_VERSION,
+            now = { currentTimeMillis() },
+        )
+    }
+
+    // 引导埋点还没有接入真实上报，调试构建先打到控制台，便于手动核对事件顺序
+    private fun setupGuideAnalytics() {
+        pagedGuideAnalytics = GuideAnalyticsRecorder(
+            GuideAnalyticsSink { event ->
+                if (guideDebugAvailable) {
+                    println(
+                        "[guide] ${event.name} session=${event.sessionId} " +
+                            "step=${event.stepId} index=${event.stepIndex} reason=${event.reason}",
+                    )
+                }
+            },
+        )
+    }
+
+    private fun setupPagedGuideObserver() {
+        unsubscribePagedGuide?.invoke()
+        unsubscribePagedGuide = GuideSessionStore.observe {
+            val session = GuideSessionStore.session
+            val index = pagedGuideIndex()
+            if (session.sessionId == AgentBusPagedGuide.SESSION_ID) {
+                pagedGuideProgressRecorder?.onSession(session)
+                val restored = pagedGuideResumePending
+                pagedGuideResumePending = false
+                pagedGuideAnalytics?.onSession(session, restored = restored)
+            }
+            if (index == null) {
+                if (pagedGuideLastAnimatedIndex != null) {
+                    when (session.state) {
+                        GuideState.Completed -> pagedGuideController.announce("引导已完成")
+                        GuideState.Skipped -> pagedGuideController.announce("已退出引导")
+                        else -> Unit
+                    }
+                }
+                pagedGuideController.rowRef = null
+                pagedGuideLastAnimatedIndex = null
+            } else {
+                val previous = pagedGuideLastAnimatedIndex
+                if (previous != null && previous != index && pagedGuideController.rowRef != null) {
+                    pagedGuideController.animateTo(index)
+                    pagedGuideController.announce(
+                        pagedGuideAnnouncement(AgentBusPagedGuide.pages, index),
+                    )
+                }
+                pagedGuideLastAnimatedIndex = index
+            }
+            // 整页引导打开时把底层首页从无障碍树里拿掉，避免 TalkBack 读到
+            // 列表/底栏这些被盖住的节点；用 visibility 而不是移除，保留布局与滚动
+            pagedGuideActive = index != null
+            pagedGuideRevision++
+        }
+    }
+
+    private fun startPagedGuideDebug() {
+        if (!guideDebugAvailable) return
+        showSettings = false
+        AgentBusGuideStore.dispatch(AgentBusGuideEvent.Skip)
+        val saved = pagedGuideProgressStorage?.load(AgentBusPagedGuide.SESSION_ID)
+        val resumeIndex = saved
+            ?.takeIf {
+                it.specVersion == AgentBusPagedGuide.SPEC_VERSION &&
+                    it.status == GuideProgressStatus.IN_PROGRESS
+            }
+            ?.lastStepIndex
+            ?.coerceIn(0, AgentBusPagedGuide.pages.lastIndex)
+            ?: 0
+        pagedGuideResumePending = resumeIndex > 0
+        GuideSessionStore.start(
+            AgentBusPagedGuide.SESSION_ID,
+            AgentBusPagedGuide.steps,
+            initialIndex = resumeIndex,
+        )
+        pagedGuideRevision++
+    }
+
+    // 首次进入首页自动展示整页引导；完成或跳过后不再打扰，未完成则回到上次页面
+    private fun maybeAutoShowPagedGuide() {
+        if (pagedGuideAutoChecked || !alive) return
+        val storage = pagedGuideProgressStorage ?: return
+        if (GuideSessionStore.session.currentMode != null) return
+        // 跨页 Spotlight 引导进行中时不要抢当前画面
+        when (AgentBusGuideStore.session.state) {
+            AgentBusGuideState.Idle,
+            AgentBusGuideState.Completed,
+            AgentBusGuideState.Skipped -> Unit
+
+            else -> return
+        }
+        if (showSettings || showAgentSheet || showNewTaskSheet) return
+        pagedGuideAutoChecked = true
+        val initialIndex = pagedGuideAutoStartIndex(
+            progress = storage.load(AgentBusPagedGuide.SESSION_ID),
+            specVersion = AgentBusPagedGuide.SPEC_VERSION,
+            pageCount = AgentBusPagedGuide.pages.size,
+        ) ?: return
+        pagedGuideResumePending = initialIndex > 0
+        GuideSessionStore.start(
+            AgentBusPagedGuide.SESSION_ID,
+            AgentBusPagedGuide.steps,
+            initialIndex = initialIndex,
+        )
+        pagedGuideRevision++
+    }
+
+    private fun pagedGuideProgressLabel(): String {
+        val progress = pagedGuideProgressStorage?.load(AgentBusPagedGuide.SESSION_ID)
+            ?: return "未开始"
+        if (progress.specVersion != AgentBusPagedGuide.SPEC_VERSION) return "版本已变化"
+        return when (progress.status) {
+            GuideProgressStatus.IN_PROGRESS -> "进行到第 ${progress.lastStepIndex + 1} 页"
+            GuideProgressStatus.COMPLETED -> "已完成"
+            GuideProgressStatus.SKIPPED -> "已跳过"
+        }
+    }
+
+    private fun resetPagedGuideProgress() {
+        pagedGuideProgressStorage?.clear(AgentBusPagedGuide.SESSION_ID)
+        pagedGuideController.rowRef = null
+        pagedGuideLastAnimatedIndex = null
+        settingsPhonesRevision++
+    }
+
+    private fun pagedGuideIndex(): Int? {
+        if (GuideSessionStore.session.currentMode != GuideMode.PAGED) return null
+        return (GuideSessionStore.session.state as? GuideState.Active)?.stepIndex
+    }
+
+    private fun handlePagedGuideBack(): Boolean {
+        val index = pagedGuideIndex() ?: return false
+        if (index > 0) {
+            GuideSessionStore.dispatch(GuideEvent.Previous)
+        } else {
+            GuideSessionStore.dispatch(GuideEvent.Skip)
+        }
+        return true
+    }
+
+    private fun guidePageFrame(): GuideFrame = GuideFrame(
+        x = 0f,
+        y = 0f,
+        width = pagerData.pageViewWidth,
+        height = pagerData.pageViewHeight,
+    )
+
+    private fun guideContent(): GuideContent = when (AgentBusGuideStore.session.state) {
+        is AgentBusGuideState.ShowingHomeAgent -> GuideContent(
+            title = "电脑与 Agent 状态",
+            body = "这里查看电脑和 Agent 的在线状态，点头像可以管理 Agent。",
+            primaryLabel = "下一步",
+            secondaryLabel = "跳过",
+            step = 1,
+        )
+        is AgentBusGuideState.ShowingHomeNewTask -> GuideContent(
+            title = "从这里创建新任务",
+            body = "需要电脑做事时，从这里选择 Agent 并创建新任务。",
+            primaryLabel = "完成",
+            secondaryLabel = "跳过",
+            step = 3,
+        )
+        else -> GuideContent("", "", "", "")
+    }
+
+    private fun advanceGuide() {
+        when (AgentBusGuideStore.session.state) {
+            is AgentBusGuideState.ShowingHomeAgent -> {
+                AgentBusGuideStore.dispatch(AgentBusGuideEvent.Next)
+                acquireModule<RouterModule>(RouterModule.MODULE_NAME).openPage(
+                    "bus_chat",
+                    JSONObject().apply {
+                        put("pageName", "bus_chat")
+                        put("guideMock", "1")
+                        put("guideSessionId", AgentBusGuideStore.session.sessionId)
+                    },
+                )
+            }
+            is AgentBusGuideState.ShowingHomeNewTask -> AgentBusGuideStore.dispatch(AgentBusGuideEvent.Next)
+            else -> Unit
+        }
+    }
+
     override fun pageDidAppear() {
         super.pageDidAppear()
+        if (AgentBusGuideStore.session.state === AgentBusGuideState.ReturningHome) {
+            AgentBusGuideStore.dispatch(AgentBusGuideEvent.HomeAppeared)
+        }
+        guideHost?.onPageAppeared()
+        maybeAutoShowPagedGuide()
         // 从会话页返回时重新读一次标记，保证行尾点和服务端最新的 updatedAt 对齐
         refreshUnreadMarkers()
         syncTaskRows()
@@ -1603,8 +1881,17 @@ internal class DshBusHomePage : BasePager() {
         super.created()
         // 首页所有尺寸都按画布 375 等比换算；created 先设一次，避免首屏用到默认值 1
         BusHomeTokens.updateHomeDesignScale(pagerData.pageViewWidth)
+        guideDebugAvailable = runCatching {
+            acquireModule<BridgeModule>(BridgeModule.MODULE_NAME).isDebugBuild()
+        }.getOrDefault(false)
+        setupGuideHost()
+        setupPagedGuideProgress()
+        setupGuideAnalytics()
+        setupPagedGuideObserver()
         getBackPressHandler().addCallback(object : BackPressCallback() {
             override fun handleOnBackPressed() {
+                if (guideHost?.onBackPressed() == true) return
+                if (handlePagedGuideBack()) return
                 when {
                     taskSwipeState.hasOpenRow() -> taskSwipeState.closeAll()
                     showThemePicker -> showThemePicker = false
@@ -1998,6 +2285,25 @@ internal class DshBusHomePage : BasePager() {
 
     override fun pageWillDestroy() {
         alive = false
+        when (AgentBusGuideStore.session.state) {
+            is AgentBusGuideState.ShowingHomeAgent,
+            AgentBusGuideState.OpeningMockChat,
+            AgentBusGuideState.ReturningHome,
+            is AgentBusGuideState.ShowingHomeNewTask,
+            -> AgentBusGuideStore.dispatch(AgentBusGuideEvent.Skip)
+            else -> Unit
+        }
+        unsubscribeGuide?.invoke()
+        unsubscribeGuide = null
+        unsubscribePagedGuide?.invoke()
+        unsubscribePagedGuide = null
+        pagedGuideController.rowRef = null
+        // 整页引导不在这里写 skipped：页面销毁可能只是 Activity 重建，
+        // 保留 in_progress 才能按持久化规则恢复；用户主动退出走跳过/完成
+        guideHost?.onPageWillDestroy()
+        guideHost = null
+        guideAvatarRef = null
+        guideFabRef = null
         runCatching {
             acquireModule<BridgeModule>(BridgeModule.MODULE_NAME)
                 .setNavigationBarColor(0x00000000L, themeColors.isDark)
@@ -2045,6 +2351,8 @@ internal class DshBusHomePage : BasePager() {
                     View {
                         attr {
                             flexDirectionColumn()
+                            // 整页引导打开时整块隐藏（保留布局），不让 TalkBack 读到里面的节点
+                            visibility(!this@DshBusHomePage.pagedGuideActive)
                             paddingLeft(BusHomeTokens.spacePage)
                             paddingRight(BusHomeTokens.spacePage)
                             paddingTop(BusHomeSectionTokens.topPanelPaddingTop)
@@ -2086,105 +2394,187 @@ internal class DshBusHomePage : BasePager() {
                             agentAlert = { this@DshBusHomePage.agentAlertNow() },
                             onSelectView = { this@DshBusHomePage.selectListViewMode(it) },
                             onOpenAgentSheet = { this@DshBusHomePage.openAgentSheet() },
+                            onAvatarRef = { ref ->
+                                this@DshBusHomePage.guideAvatarRef = ref
+                                this@DshBusHomePage.guideHost?.registerAnchor(
+                                    id = "home.agentAvatar",
+                                    ref = ref,
+                                    shape = GuideHoleShape.RoundedRect(radius = busHomePx(22f), padding = 0f),
+                                    padding = busHomePx(6f),
+                                )
+                            },
+                            onAvatarLayoutChanged = { frame ->
+                                this@DshBusHomePage.guideHost?.onAnchorLayoutChanged(
+                                    id = "home.agentAvatar",
+                                    frame = frame,
+                                )
+                            },
+                            onAvatarDisappeared = {
+                                this@DshBusHomePage.guideHost?.onAnchorDisappeared("home.agentAvatar")
+                            },
                         )
                     }
 
-                    // ③ 列表区 / 审批区（共用顶部导航与底部栏，不新开页面）
-                    vif({
-                        this@DshBusHomePage.viewMode != BUS_VIEW_APPROVAL &&
-                            this@DshBusHomePage.bodyState == BusHomeBodyState.Content
-                    }) {
-                        vbind({ this@DshBusHomePage.listRevision }) {
-                            BusHomeTaskList(
-                                rows = this@DshBusHomePage.taskRows,
-                                cardWidth = busHomeCardWidth(pageWidth),
-                                rowWidth = busHomeRowWidth(pageWidth),
+                    View {
+                        attr {
+                            flex(1f)
+                            flexDirectionColumn()
+                            visibility(!this@DshBusHomePage.pagedGuideActive)
+                        }
+                        // ③ 列表区 / 审批区（共用顶部导航与底部栏，不新开页面）
+                        vif({
+                            this@DshBusHomePage.viewMode != BUS_VIEW_APPROVAL &&
+                                this@DshBusHomePage.bodyState == BusHomeBodyState.Content
+                        }) {
+                            vbind({ this@DshBusHomePage.listRevision }) {
+                                BusHomeTaskList(
+                                    rows = this@DshBusHomePage.taskRows,
+                                    cardWidth = busHomeCardWidth(pageWidth),
+                                    rowWidth = busHomeRowWidth(pageWidth),
+                                    palette = p,
+                                    topFadeVisible = { this@DshBusHomePage.listScrolled },
+                                    initialRenderRows = BUS_HOME_INITIAL_RENDER_ROWS,
+                                    maxRenderedRows = BUS_HOME_MAX_RENDERED_ROWS,
+                                    preloadHeight = pageHeight,
+                                    initialContentOffset = this@DshBusHomePage.taskListRestoreOffset,
+                                    onScrollY = {
+                                        this@DshBusHomePage.taskListScrollY = it
+                                        this@DshBusHomePage.listScrolled = it > 1f
+                                    },
+                                    swipeState = this@DshBusHomePage.taskSwipeState,
+                                    swipeRevision = { this@DshBusHomePage.taskSwipeRevision },
+                                    onOpenTask = { this@DshBusHomePage.openBusChat(it) },
+                                    onRemoveTask = { this@DshBusHomePage.removeTask(it) },
+                                    unread = { this@DshBusHomePage.isTaskUnread(it) },
+                                    agentError = { this@DshBusHomePage.taskAgentError(it) },
+                                    onToggleGroup = { key, expanded ->
+                                        this@DshBusHomePage.setProjectExpanded(key, expanded)
+                                    },
+                                    onGroupMenu = { this@DshBusHomePage.openProjectMenu(it.name, it.path) },
+                                )
+                            }
+                        }
+                        vif({
+                            this@DshBusHomePage.viewMode != BUS_VIEW_APPROVAL &&
+                                this@DshBusHomePage.bodyState == BusHomeBodyState.DisabledComputer
+                        }) {
+                            // 没有电脑：保留改版前的「还没有连接电脑」空态与连接入口
+                            BusHomeNoComputer(
                                 palette = p,
-                                topFadeVisible = { this@DshBusHomePage.listScrolled },
-                                initialRenderRows = BUS_HOME_INITIAL_RENDER_ROWS,
-                                maxRenderedRows = BUS_HOME_MAX_RENDERED_ROWS,
-                                preloadHeight = pageHeight,
-                                initialContentOffset = this@DshBusHomePage.taskListRestoreOffset,
-                                onScrollY = {
-                                    this@DshBusHomePage.taskListScrollY = it
-                                    this@DshBusHomePage.listScrolled = it > 1f
-                                },
-                                swipeState = this@DshBusHomePage.taskSwipeState,
-                                swipeRevision = { this@DshBusHomePage.taskSwipeRevision },
-                                onOpenTask = { this@DshBusHomePage.openBusChat(it) },
-                                onRemoveTask = { this@DshBusHomePage.removeTask(it) },
-                                unread = { this@DshBusHomePage.isTaskUnread(it) },
-                                agentError = { this@DshBusHomePage.taskAgentError(it) },
-                                onToggleGroup = { key, expanded ->
-                                    this@DshBusHomePage.setProjectExpanded(key, expanded)
-                                },
-                                onGroupMenu = { this@DshBusHomePage.openProjectMenu(it.name, it.path) },
+                                onGuide = { this@DshBusHomePage.openDeviceSheet() },
+                                onScan = { this@DshBusHomePage.openAddComputer() },
+                                onSsh = { this@DshBusHomePage.openSshSetup() },
                             )
                         }
-                    }
-                    vif({
-                        this@DshBusHomePage.viewMode != BUS_VIEW_APPROVAL &&
-                            this@DshBusHomePage.bodyState == BusHomeBodyState.DisabledComputer
-                    }) {
-                        // 没有电脑：保留改版前的「还没有连接电脑」空态与连接入口
-                        BusHomeNoComputer(
-                            palette = p,
-                            onGuide = { this@DshBusHomePage.openDeviceSheet() },
-                            onScan = { this@DshBusHomePage.openAddComputer() },
-                            onSsh = { this@DshBusHomePage.openSshSetup() },
-                        )
-                    }
-                    vif({
-                        this@DshBusHomePage.viewMode != BUS_VIEW_APPROVAL &&
-                            this@DshBusHomePage.bodyState == BusHomeBodyState.NoTasks
-                    }) {
-                        BusHomeEmptyTasks(palette = p, isDark = p.isDark)
-                    }
-                    vif({ this@DshBusHomePage.viewMode == BUS_VIEW_APPROVAL }) {
-                        // 卡片序列 + 筛选段变化才重建整块；作答状态一律走 lambda，
-                        // 否则每处理一张卡就整列重建、滚动位置丢失
-                        vbind({ this@DshBusHomePage.approvalBindKey() }) {
-                            BusApprovalBoard(
-                                items = this@DshBusHomePage.approvalItemsNow(),
-                                filter = this@DshBusHomePage.approvalFilter,
-                                answered = { this@DshBusHomePage.approvalAnswered },
-                                phases = { this@DshBusHomePage.approvalStates },
-                                expandedDetails = { this@DshBusHomePage.approvalExpandedDetails },
-                                selection = { this@DshBusHomePage.approvalSelection },
-                                busyKey = { this@DshBusHomePage.approvalBusyKey },
-                                error = { this@DshBusHomePage.approvalError },
-                                loading = { this@DshBusHomePage.approvalLoading },
-                                emptyTitle = { this@DshBusHomePage.approvalEmptyTitle() },
-                                emptySub = { this@DshBusHomePage.approvalEmptySub() },
-                                topFadeVisible = { this@DshBusHomePage.approvalScrolled },
-                                palette = p,
-                                onFilter = { this@DshBusHomePage.approvalFilter = it },
-                                onToggleOption = { item, question, label ->
-                                    this@DshBusHomePage.toggleApprovalOption(item, question, label)
-                                },
-                                onAnswer = { item, allow, answers ->
-                                    this@DshBusHomePage.answerApproval(item, allow, answers)
-                                },
-                                onOpenTask = { this@DshBusHomePage.openApprovalTask(it) },
-                                onToggleDetail = { this@DshBusHomePage.toggleApprovalDetail(it) },
-                                onScrollY = { this@DshBusHomePage.approvalScrolled = it > 1f },
-                            )
+                        vif({
+                            this@DshBusHomePage.viewMode != BUS_VIEW_APPROVAL &&
+                                this@DshBusHomePage.bodyState == BusHomeBodyState.NoTasks
+                        }) {
+                            BusHomeEmptyTasks(palette = p, isDark = p.isDark)
+                        }
+                        vif({ this@DshBusHomePage.viewMode == BUS_VIEW_APPROVAL }) {
+                            // 卡片序列 + 筛选段变化才重建整块；作答状态一律走 lambda，
+                            // 否则每处理一张卡就整列重建、滚动位置丢失
+                            vbind({ this@DshBusHomePage.approvalBindKey() }) {
+                                BusApprovalBoard(
+                                    items = this@DshBusHomePage.approvalItemsNow(),
+                                    filter = this@DshBusHomePage.approvalFilter,
+                                    answered = { this@DshBusHomePage.approvalAnswered },
+                                    phases = { this@DshBusHomePage.approvalStates },
+                                    expandedDetails = { this@DshBusHomePage.approvalExpandedDetails },
+                                    selection = { this@DshBusHomePage.approvalSelection },
+                                    busyKey = { this@DshBusHomePage.approvalBusyKey },
+                                    error = { this@DshBusHomePage.approvalError },
+                                    loading = { this@DshBusHomePage.approvalLoading },
+                                    emptyTitle = { this@DshBusHomePage.approvalEmptyTitle() },
+                                    emptySub = { this@DshBusHomePage.approvalEmptySub() },
+                                    topFadeVisible = { this@DshBusHomePage.approvalScrolled },
+                                    palette = p,
+                                    onFilter = { this@DshBusHomePage.approvalFilter = it },
+                                    onToggleOption = { item, question, label ->
+                                        this@DshBusHomePage.toggleApprovalOption(item, question, label)
+                                    },
+                                    onAnswer = { item, allow, answers ->
+                                        this@DshBusHomePage.answerApproval(item, allow, answers)
+                                    },
+                                    onOpenTask = { this@DshBusHomePage.openApprovalTask(it) },
+                                    onToggleDetail = { this@DshBusHomePage.toggleApprovalDetail(it) },
+                                    onScrollY = { this@DshBusHomePage.approvalScrolled = it > 1f },
+                                )
+                            }
                         }
                     }
 
                     // ④ 底部 160 渐隐 + ⑤ 悬浮栏（胶囊 + FAB），都是绝对定位
                     BusHomeBottomFade(isDark = p.isDark)
-                    BusHomeBottomBar(
-                        barWidth = busHomeCardWidth(pageWidth),
-                        palette = p,
-                        viewMode = { this@DshBusHomePage.viewMode },
-                        badgeCount = { this@DshBusHomePage.openApprovalCount() },
-                        hidden = { this@DshBusHomePage.showSettings },
-                        fabEnabled = this@DshBusHomePage.homeView.device != null,
-                        onSelectListView = { this@DshBusHomePage.selectListView() },
-                        onSelectApprovalView = { this@DshBusHomePage.selectApprovalView() },
-                        onNewTask = { this@DshBusHomePage.openDraftChat() },
-                    )
+                    // hidden() 读的是普通函数，引导态或设置开合时靠 vbind 重建底栏
+                    vbind({
+                        this@DshBusHomePage.pagedGuideRevision
+                        this@DshBusHomePage.pagedGuideIndex() != null
+                    }) {
+                        BusHomeBottomBar(
+                            barWidth = busHomeCardWidth(pageWidth),
+                            palette = p,
+                            viewMode = { this@DshBusHomePage.viewMode },
+                            badgeCount = { this@DshBusHomePage.openApprovalCount() },
+                            hidden = {
+                                this@DshBusHomePage.showSettings ||
+                                    this@DshBusHomePage.pagedGuideIndex() != null
+                            },
+                            fabEnabled = this@DshBusHomePage.homeView.device != null,
+                            onSelectListView = { this@DshBusHomePage.selectListView() },
+                            onSelectApprovalView = { this@DshBusHomePage.selectApprovalView() },
+                            onNewTask = { this@DshBusHomePage.openDraftChat() },
+                            onFabRef = { ref ->
+                                this@DshBusHomePage.guideFabRef = ref
+                                this@DshBusHomePage.guideHost?.registerAnchor(
+                                    id = "home.newTask",
+                                    ref = ref,
+                                    shape = GuideHoleShape.Circle(padding = 0f),
+                                    padding = busHomePx(6f),
+                                )
+                            },
+                            onFabLayoutChanged = { frame ->
+                                this@DshBusHomePage.guideHost?.onAnchorLayoutChanged(
+                                    id = "home.newTask",
+                                    frame = frame,
+                                )
+                            },
+                            onFabDisappeared = {
+                                this@DshBusHomePage.guideHost?.onAnchorDisappeared("home.newTask")
+                            },
+                        )
+                    }
+                    vif({ this@DshBusHomePage.guideToast.isNotEmpty() }) {
+                        View {
+                            attr {
+                                absolutePositionAllZero()
+                                zIndex(80)
+                                alignItemsCenter()
+                                justifyContentFlexEnd()
+                                paddingBottom(busHomePx(118f))
+                                touchEnable(false)
+                            }
+                            View {
+                                attr {
+                                    backgroundColor(Color(0xCC24222A))
+                                    borderRadius(busHomePx(12f))
+                                    paddingLeft(busHomePx(14f))
+                                    paddingRight(busHomePx(14f))
+                                    paddingTop(busHomePx(10f))
+                                    paddingBottom(busHomePx(10f))
+                                    alignItemsCenter()
+                                }
+                                Text {
+                                    attr {
+                                        text(this@DshBusHomePage.guideToast)
+                                        fontSize(busHomePx(14f))
+                                        color(Color(0xFFFFFFFF))
+                                    }
+                                }
+                            }
+                        }
+                    }
                     BusHomeRemoveUndoBar(
                         pageWidth = pageWidth,
                         palette = p,
@@ -2205,6 +2595,74 @@ internal class DshBusHomePage : BasePager() {
                             }
                         },
                     )
+                    // 条件里带上 revision：pagedGuideIndex 本身不可观察，
+                    // 翻页/结束要靠 revision 触发重新求值
+                    vif({
+                        this@DshBusHomePage.pagedGuideRevision >= 0 &&
+                            this@DshBusHomePage.pagedGuideIndex() != null
+                    }) {
+                        vbind({ GuideSessionStore.session.sessionId }) {
+                            PagedGuideOverlay(
+                                pages = AgentBusPagedGuide.pages,
+                                currentIndex = { this@DshBusHomePage.pagedGuideIndex() ?: 0 },
+                                revision = { this@DshBusHomePage.pagedGuideRevision },
+                                page = this@DshBusHomePage.guidePageFrame(),
+                                topInset = dshTopInset(
+                                    this@DshBusHomePage.pagerData.statusBarHeight,
+                                    this@DshBusHomePage.pagerData.safeAreaInsets.top,
+                                ),
+                                bottomInset = this@DshBusHomePage.pagerData.safeAreaInsets.bottom,
+                                controller = this@DshBusHomePage.pagedGuideController,
+                                onPageChanged = { index ->
+                                    val session = GuideSessionStore.session
+                                    GuideSessionStore.dispatch(
+                                        GuideEvent.PagedPageChanged(
+                                            sessionId = session.sessionId,
+                                            stepId = session.stepId,
+                                            generation = session.generation,
+                                            index = index,
+                                        ),
+                                    )
+                                },
+                                onComplete = { GuideSessionStore.dispatch(GuideEvent.Complete) },
+                                onSkip = { GuideSessionStore.dispatch(GuideEvent.Skip) },
+                            )
+                        }
+                    }
+                    vif({
+                        this@DshBusHomePage.guideRevision >= 0 &&
+                            this@DshBusHomePage.guideHost?.showsOverlay == true
+                    }) {
+                        vbind({
+                            GuideHomeOverlayBinding(
+                                revision = this@DshBusHomePage.guideRevision,
+                                width = this@DshBusHomePage.pagerData.pageViewWidth,
+                                height = this@DshBusHomePage.pagerData.pageViewHeight,
+                            )
+                        }) {
+                            val host = this@DshBusHomePage.guideHost ?: return@vbind
+                            GuideOverlay(
+                                content = this@DshBusHomePage.guideContent(),
+                                page = this@DshBusHomePage.guidePageFrame(),
+                                hole = host.hole,
+                                safeArea = this@DshBusHomePage.guidePageFrame().let { page ->
+                                    val top = dshTopInset(
+                                        this@DshBusHomePage.pagerData.statusBarHeight,
+                                        this@DshBusHomePage.pagerData.safeAreaInsets.top,
+                                    )
+                                    GuideFrame(
+                                        page.x,
+                                        top,
+                                        page.width,
+                                        (page.bottom - top - this@DshBusHomePage.pagerData.safeAreaInsets.bottom)
+                                            .coerceAtLeast(0f),
+                                    )
+                                },
+                                onPrimary = { this@DshBusHomePage.advanceGuide() },
+                                onSkip = { AgentBusGuideStore.dispatch(AgentBusGuideEvent.Skip) },
+                            )
+                        }
+                    }
                 }
             }
 
@@ -2333,6 +2791,11 @@ internal class DshBusHomePage : BasePager() {
                     onRemovePhone = { this@DshBusHomePage.askRemovePhone(it) },
                     onRevokeGroup = { this@DshBusHomePage.askRevokeGroup() },
                     onPickTheme = { this@DshBusHomePage.showThemePicker = true },
+                    showGuideDebug = this@DshBusHomePage.guideDebugAvailable,
+                    onStartGuide = { this@DshBusHomePage.startGuideDebug() },
+                    pagedGuideProgressLabel = this@DshBusHomePage.pagedGuideProgressLabel(),
+                    onStartPagedGuide = { this@DshBusHomePage.startPagedGuideDebug() },
+                    onResetPagedGuide = { this@DshBusHomePage.resetPagedGuideProgress() },
                     onOpenLicenses = { this@DshBusHomePage.showLicenses = true },
                     showLicenses = { this@DshBusHomePage.showLicenses },
                     onCloseLicenses = { this@DshBusHomePage.showLicenses = false },
@@ -2523,6 +2986,12 @@ private data class BusHomeBindKey(
     val palette: BusHomePalette,
     val hasDevice: Boolean,
     val hasConnection: Boolean,
+)
+
+private data class GuideHomeOverlayBinding(
+    val revision: Int,
+    val width: Float,
+    val height: Float,
 )
 
 /** 「按项目」组标题菜单；目前只有协议 3.8 的移出列表一项。 */

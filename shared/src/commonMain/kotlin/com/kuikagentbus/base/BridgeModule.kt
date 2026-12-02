@@ -97,6 +97,10 @@ class BridgeModule : Module() {
     fun screenCornerRadius(): Float =
         syncCallNativeMethod("getScreenCornerRadius", null, null).toFloatOrNull() ?: 0f
 
+    /** 是否允许显示开发调试入口；原生未实现时按 release 处理。 */
+    fun isDebugBuild(): Boolean =
+        syncCallNativeMethod("isDebugBuild", null, null) == "true"
+
     /**
      * 当前 IME 底边 inset（dp，含导航栏）。
      *

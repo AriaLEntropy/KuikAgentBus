@@ -122,6 +122,8 @@ class KRBridgeModule : KuiklyRenderBaseModule() {
                 screenCornerRadius()
             }
 
+            "isDebugBuild" -> BuildConfig.DEBUG.toString()
+
             "imeInsetBottom" -> {
                 imeInsetBottom()
             }
