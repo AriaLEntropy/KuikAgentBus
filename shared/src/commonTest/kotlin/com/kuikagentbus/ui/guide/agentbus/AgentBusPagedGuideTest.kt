@@ -1,6 +1,6 @@
 package com.kuikagentbus.ui.guide.agentbus
 
-import com.kuikagentbus.ui.guide.GuideMode
+import io.github.arialentropy.guide.core.GuideMode
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue

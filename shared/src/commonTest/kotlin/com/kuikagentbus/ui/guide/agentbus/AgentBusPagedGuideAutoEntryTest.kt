@@ -1,7 +1,7 @@
 package com.kuikagentbus.ui.guide.agentbus
 
-import com.kuikagentbus.ui.guide.GuideProgress
-import com.kuikagentbus.ui.guide.GuideProgressStatus
+import io.github.arialentropy.guide.core.GuideProgress
+import io.github.arialentropy.guide.core.GuideProgressStatus
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull

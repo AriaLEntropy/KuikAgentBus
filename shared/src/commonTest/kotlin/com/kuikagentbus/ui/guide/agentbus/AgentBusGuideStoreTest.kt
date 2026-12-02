@@ -1,8 +1,8 @@
 package com.kuikagentbus.ui.guide.agentbus
 
-import com.kuikagentbus.ui.guide.GuideEvent
-import com.kuikagentbus.ui.guide.GuideSessionStore
-import com.kuikagentbus.ui.guide.GuideState
+import io.github.arialentropy.guide.core.GuideEvent
+import io.github.arialentropy.guide.core.GuideSessionStore
+import io.github.arialentropy.guide.core.GuideState
 import kotlin.test.Test
 import kotlin.test.assertEquals
 

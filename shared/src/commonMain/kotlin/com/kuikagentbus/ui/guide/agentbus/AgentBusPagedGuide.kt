@@ -1,10 +1,10 @@
 package com.kuikagentbus.ui.guide.agentbus
 
-import com.kuikagentbus.ui.guide.GuideMode
-import com.kuikagentbus.ui.guide.GuideProgress
-import com.kuikagentbus.ui.guide.GuideProgressStatus
-import com.kuikagentbus.ui.guide.GuideStep
-import com.kuikagentbus.ui.guide.PagedGuidePage
+import io.github.arialentropy.guide.core.GuideMode
+import io.github.arialentropy.guide.core.GuideProgress
+import io.github.arialentropy.guide.core.GuideProgressStatus
+import io.github.arialentropy.guide.core.GuideStep
+import io.github.arialentropy.guide.PagedGuidePage
 
 internal object AgentBusPagedGuide {
     const val SESSION_ID = "agentbus.paged.v1"
