@@ -2,6 +2,7 @@ package com.kuikagentbus.ui.chat
 
 import com.kuikagentbus.base.BasePager
 import com.kuikagentbus.base.BridgeModule
+import com.kuikagentbus.demo.DemoConversationSource
 import com.kuikagentbus.protocol.BUS_DELETE_TASK_CONFIRM_MESSAGE
 import com.kuikagentbus.protocol.BUS_DELETE_TASK_CONFIRM_TITLE
 import com.kuikagentbus.protocol.BUS_UPLOAD_MAX_IMAGES
@@ -286,6 +287,7 @@ internal class BusChatPage : BasePager() {
     private var lastStatus = ""
     private var runningRound = 0L
     private var guideMock by observable(false)
+    private var demoMode by observable(false)
     private var guideSessionId = ""
     private var guideHost: GuideHost? = null
     private var unsubscribeGuide: (() -> Unit)? = null
@@ -305,6 +307,7 @@ internal class BusChatPage : BasePager() {
         val params = pageData.params
         guideMock = params.optString("guideMock") == "1"
         guideSessionId = params.optString("guideSessionId")
+        demoMode = params.optString("demoMode") == "1"
         val source: ConversationSource = if (guideMock) {
             taskId = MOCK_CONVERSATION_TASK_ID
             computerAgentId = MOCK_CONVERSATION_AGENT_ID
@@ -327,6 +330,28 @@ internal class BusChatPage : BasePager() {
             store = null
             localHidden = null
             MockConversationSource(pagerId = pagerId)
+        } else if (demoMode) {
+            taskId = params.optString("taskId")
+            computerAgentId = params.optString("agentId")
+            hostId = ""
+            taskUpdatedAt = params.optString("updatedAt")
+            sourceKind = params.optString("source")
+            connectorId = params.optString("connectorId")
+            agentKey = params.optString("agentKey")
+            agentName = params.optString("agentName")
+            hostName = params.optString("hostName")
+            store = null
+            localHidden = null
+            projectPath = params.optString("projectPath")
+            projectName = params.optString("projectName")
+            projectsRoot = ""
+            modelId = params.optString("model")
+            effort = params.optString("effort")
+            autoApprove = false
+            canAutoApprove = params.optString("canAutoApprove") == "true"
+            title = "演示 · " + params.optString("title").ifBlank { "对话" }
+            controllable = true
+            DemoConversationSource()
         } else {
             taskId = params.optString("taskId")
             computerAgentId = params.optString("agentId")
@@ -379,7 +404,7 @@ internal class BusChatPage : BasePager() {
         }
         chatSource = source
         computerOnline = source.isConnected()
-        if (!guideMock) {
+        if (!guideMock && !demoMode) {
             acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME).subscribe { state ->
                 if (!alive) return@subscribe
                 setTimeout(pagerId, 0) {
@@ -793,7 +818,9 @@ internal class BusChatPage : BasePager() {
         if (taskId.isNotEmpty()) {
             val info = chatSource?.taskInfo(taskId)
             if (info != null) {
-                if (info.title.isNotBlank()) title = info.title
+                if (info.title.isNotBlank()) {
+                    title = if (demoMode) "演示 · ${info.title}" else info.title
+                }
                 if (info.agentName.isNotBlank()) agentName = info.agentName
                 if (info.projectName.isNotBlank()) projectName = info.projectName
                 if (info.model.isNotBlank()) {

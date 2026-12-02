@@ -2,6 +2,8 @@ package com.kuikagentbus.ui.home
 
 import com.kuikagentbus.base.BasePager
 import com.kuikagentbus.base.BridgeModule
+import com.kuikagentbus.demo.BusDemoController
+import com.kuikagentbus.demo.DemoBusData
 import com.kuikagentbus.protocol.BUS_REMOVE_PROJECT_CONFIRM_MESSAGE
 import com.kuikagentbus.protocol.BUS_REMOVE_PROJECT_CONFIRM_TITLE
 import com.kuikagentbus.protocol.BUS_RESTART_CONNECTOR_CONFIRM_MESSAGE
@@ -257,11 +259,13 @@ internal class DshBusHomePage : BasePager() {
     private var guideFabRef: ViewRef<DivView>? = null
     private var guideDebugAvailable = false
     private var guideToast by observable("")
+    private var demoActive by observable(false)
+    private var demoSnapshotUnsubscribe: (() -> Unit)? = null
 
     /** 首页的 startTask / removeProject 也走统一发送入口（16 KiB、同 id 重试、60 秒未确认）。 */
     private val commandSender: BusCommandSender by lazy {
         BusCommandSender(
-            transport = HomeRelayCommandTransport(
+            transport = HomeBusCommandTransport(
                 relay = acquireModule(DshRelayModule.MODULE_NAME),
                 pagerId = pagerId,
             ),
@@ -633,9 +637,21 @@ internal class DshBusHomePage : BasePager() {
         }
         // diffUpdate 只重建内容变化的行；当前滑动行被替换时才结束未落定的拖动
         taskSwipeState.prepareForRowRefresh(taskRows, nextRows, force)
-        // 行身份只认任务 id / 分组 key：状态、时间、摘要变化留给 diffUpdate。
-        // 新增、移除或排序变化必须重建列表，vforLazy 不会因为插入一行而刷新条数。
-        val structural = force || !sameTaskAreaRowOrder(taskRows, nextRows)
+        // 行身份只认任务 id / 分组 key；新增、移除、排序变化必须重建列表。
+        // vforLazy 不会因为同一位置的 key 变化而重建节点：状态或 pending 变了
+        // 也要整体重建，否则行上还显示旧状态。时间和摘要交给 diffUpdate。
+        val statusChanged = taskRows.size != nextRows.size || taskRows.indices.any { index ->
+            val old = taskRows[index]
+            val new = nextRows[index]
+            if (old is BusTaskAreaRow.Task && new is BusTaskAreaRow.Task) {
+                old.task.id != new.task.id ||
+                    old.task.status != new.task.status ||
+                    old.task.pending != new.task.pending
+            } else {
+                old.key != new.key
+            }
+        }
+        val structural = force || statusChanged || !sameTaskAreaRowOrder(taskRows, nextRows)
         if (structural) {
             taskListRestoreOffset = taskListScrollY
             taskRows.clear()
@@ -983,6 +999,7 @@ internal class DshBusHomePage : BasePager() {
                 put("controllable", task.controllable)
                 put("autoApprove", task.autoApprove)
                 put("canAutoApprove", agent?.canAutoApprove == true)
+                if (demoActive) put("demoMode", "1")
             },
         )
     }
@@ -1113,6 +1130,7 @@ internal class DshBusHomePage : BasePager() {
                 put("controllable", true)
                 put("autoApprove", false)
                 put("canAutoApprove", agent.canAutoApprove)
+                if (demoActive) put("demoMode", "1")
             },
         )
     }
@@ -1888,6 +1906,7 @@ internal class DshBusHomePage : BasePager() {
         setupPagedGuideProgress()
         setupGuideAnalytics()
         setupPagedGuideObserver()
+        setupDemoMode()
         getBackPressHandler().addCallback(object : BackPressCallback() {
             override fun handleOnBackPressed() {
                 if (guideHost?.onBackPressed() == true) return
@@ -2071,6 +2090,11 @@ internal class DshBusHomePage : BasePager() {
     }
 
     private fun refreshBusHome() {
+        val demoJson = BusDemoController.snapshotJson()
+        if (demoJson != null) {
+            applyDemoHome(demoJson)
+            return
+        }
         val relay = acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME)
         val relayState = runCatching { relay.status() }.getOrNull()
         if (relayState != null) {
@@ -2100,6 +2124,53 @@ internal class DshBusHomePage : BasePager() {
         applyHomeView(next, authoritative)
         updateConnectionToast()
         cacheSnapshot(json)
+    }
+
+    /** 演示快照同样走 BusStore 解析；不写真实缓存，也不动 Relay 状态。 */
+    private fun applyDemoHome(json: String) {
+        val element = runCatching { busParse(json) }.getOrNull() ?: return
+        val next = buildHomeView(element) ?: return
+                if (hostId != DemoBusData.HOST_ID) setActiveHost(DemoBusData.HOST_ID)
+        applyHomeView(next, authoritative = true)
+    }
+
+    private fun setupDemoMode() {
+        demoActive = BusDemoController.active
+        if (!demoActive) return
+        // Activity 重建后会话还在：重新挂订阅并立即应用当前快照
+        attachDemoSnapshots()
+        refreshBusHome()
+    }
+
+    private fun attachDemoSnapshots() {
+        demoSnapshotUnsubscribe?.invoke()
+        demoSnapshotUnsubscribe = BusDemoController.subscribeSnapshots {
+            if (alive) refreshBusHome()
+        }
+    }
+
+    private fun startDemoMode() {
+        if (!guideDebugAvailable || BusDemoController.active) return
+        showSettings = false
+        AgentBusGuideStore.dispatch(AgentBusGuideEvent.Skip)
+        connectionToast = null
+        connectionToastDismissing = false
+        BusDemoController.start { delayMs, action ->
+            setTimeout(pagerId, delayMs.toInt()) { if (alive) action() }
+        }
+        demoActive = true
+        attachDemoSnapshots()
+        refreshBusHome()
+    }
+
+    private fun stopDemoMode() {
+        if (!BusDemoController.active) return
+        demoSnapshotUnsubscribe?.invoke()
+        demoSnapshotUnsubscribe = null
+        BusDemoController.stop()
+        demoActive = false
+        setActiveHost("")
+        refreshBusHome()
     }
 
     /** 协议校验和映射都走 BusStore；坏快照返回 null，页面保持原状态。 */
@@ -2298,6 +2369,9 @@ internal class DshBusHomePage : BasePager() {
         unsubscribePagedGuide?.invoke()
         unsubscribePagedGuide = null
         pagedGuideController.rowRef = null
+        // 演示会话是进程级对象，页面重建后重新挂订阅；这里只退订当前页面
+        demoSnapshotUnsubscribe?.invoke()
+        demoSnapshotUnsubscribe = null
         // 整页引导不在这里写 skipped：页面销毁可能只是 Activity 重建，
         // 保留 in_progress 才能按持久化规则恢复；用户主动退出走跳过/完成
         guideHost?.onPageWillDestroy()
@@ -2342,6 +2416,41 @@ internal class DshBusHomePage : BasePager() {
                                 this@DshBusHomePage.pagerData.safeAreaInsets.top,
                             ),
                         )
+                    }
+
+                    // 演示模式常驻标记：不覆盖内容，作为顶部第一行占位
+                    vif({ this@DshBusHomePage.demoActive }) {
+                        View {
+                            attr {
+                                width(pageWidth)
+                                height(busHomePx(34f))
+                                paddingLeft(busHomePx(20f))
+                                paddingRight(busHomePx(20f))
+                                flexDirectionRow()
+                                alignItemsCenter()
+                                backgroundColor(
+                                    if (p.isDark) Color(0xFF352C52) else Color(0xFFEDE7FC),
+                                )
+                            }
+                            Text {
+                                attr {
+                                    text("演示模式 · 本机示例数据")
+                                    fontSize(busHomePx(12f))
+                                    fontWeightMedium()
+                                    color(Color(0xFF6F5AE8))
+                                    flex(1f)
+                                }
+                            }
+                            Text {
+                                attr {
+                                    text("退出")
+                                    fontSize(busHomePx(12f))
+                                    fontWeightMedium()
+                                    color(Color(0xFF6F5AE8))
+                                }
+                                event { click { this@DshBusHomePage.stopDemoMode() } }
+                            }
+                        }
                     }
 
                     // ① 头部淡紫层（绝对定位、不吃触摸，压在其它内容下面）
@@ -2796,6 +2905,14 @@ internal class DshBusHomePage : BasePager() {
                     pagedGuideProgressLabel = this@DshBusHomePage.pagedGuideProgressLabel(),
                     onStartPagedGuide = { this@DshBusHomePage.startPagedGuideDebug() },
                     onResetPagedGuide = { this@DshBusHomePage.resetPagedGuideProgress() },
+                    demoActive = this@DshBusHomePage.demoActive,
+                    onToggleDemo = {
+                        if (this@DshBusHomePage.demoActive) {
+                            this@DshBusHomePage.stopDemoMode()
+                        } else {
+                            this@DshBusHomePage.startDemoMode()
+                        }
+                    },
                     onOpenLicenses = { this@DshBusHomePage.showLicenses = true },
                     showLicenses = { this@DshBusHomePage.showLicenses },
                     onCloseLicenses = { this@DshBusHomePage.showLicenses = false },
@@ -3072,18 +3189,21 @@ private fun ViewContainer<*, *>.BusProjectMenuSheet(
 private fun homeSurface(c: DshColorTokens): Color =
     if (c.isDark) Color(0xFF2A2A31) else Color(0xFFF5F5F5)
 
-/** 把 Kuikly relay / timer 适配成 BusCommandSender 的平台无关边界。 */
-private class HomeRelayCommandTransport(
+/** 把 Kuikly relay / timer 适配成 BusCommandSender 的平台无关边界；演示态优先走进程内会话。 */
+private class HomeBusCommandTransport(
     private val relay: DshRelayModule,
     private val pagerId: String,
 ) : BusCommandTransport {
     override fun send(json: String, onAck: (BusCommandAck) -> Unit) {
+        if (BusDemoController.sendCommand(json, onAck)) return
         relay.busCommand(json) { ack -> onAck(BusCommandAck(ack.status, ack.body)) }
     }
 
-    override fun snapshotJson(): String? = runCatching { relay.busHomeJson() }.getOrNull()
+    override fun snapshotJson(): String? =
+        BusDemoController.snapshotJson() ?: runCatching { relay.busHomeJson() }.getOrNull()
 
     override fun schedule(delayMs: Long, action: () -> Unit) {
+        if (BusDemoController.schedule(delayMs, action)) return
         setTimeout(pagerId, delayMs.toInt()) { action() }
     }
 }

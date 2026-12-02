@@ -66,6 +66,8 @@ internal fun ViewContainer<*, *>.BusSettingsOverlay(
     pagedGuideProgressLabel: String,
     onStartPagedGuide: () -> Unit,
     onResetPagedGuide: () -> Unit,
+    demoActive: Boolean,
+    onToggleDemo: () -> Unit,
     onOpenLicenses: () -> Unit,
     showLicenses: () -> Boolean,
     onCloseLicenses: () -> Unit,
@@ -263,6 +265,16 @@ internal fun ViewContainer<*, *>.BusSettingsOverlay(
                         colors = colors,
                         danger = true,
                         showChevron = false,
+                        showDivider = true,
+                    )
+                    DshSettingsRow(
+                        icon = "agent-preset.svg",
+                        title = "演示模式（开发）",
+                        value = { if (demoActive) "已开启，点此退出" else "进程内示例数据" },
+                        onClick = onToggleDemo,
+                        colors = colors,
+                        danger = demoActive,
+                        showChevron = !demoActive,
                         showDivider = false,
                     )
                 }
