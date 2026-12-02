@@ -68,3 +68,6 @@ docs/uiux-log-filter-design*.html
 # 本地签名库与改版记录，不入库
 /keystore/
 /docs/
+
+# Kotlin/Native cocoapods 生成物
+*.podspec
