@@ -25,6 +25,9 @@ dependencyResolutionManagement {
         maven {
             url = uri("https://hd-l.github.io/KuiklyUISqlite")
         }
+        maven {
+            url = uri("https://raw.githubusercontent.com/AriaLEntropy/KuiklyGuide/gh-pages")
+        }
     }
 }
 
@@ -34,5 +37,3 @@ include(":core:log")
 include(":core:data")
 include(":androidApp")
 include(":shared")
-include(":KuiklyGuideCore")
-include(":KuiklyGuide")
