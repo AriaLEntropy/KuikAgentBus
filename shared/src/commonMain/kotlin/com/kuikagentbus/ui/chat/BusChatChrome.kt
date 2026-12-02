@@ -401,11 +401,12 @@ private fun ViewContainer<*, *>.BusChatMenuItem(
  * 顶栏下方渐隐
  *
  * 与主页相同的四档节奏，前 24% 保持实底，46% 处仍保留 94% 不透明度
- * 起点沿用顶栏底色，交界不会出现色差硬边；空会话也保留这层
+ * 只有内容滚到顶栏下方时才显示，停顶时首条消息上方不残留渐隐带
  */
 internal fun ViewContainer<*, *>.BusChatGlassBackdrop(
     palette: BusChatPalette,
     top: Float,
+    visible: () -> Boolean,
 ) {
     val glass = palette.glassBase
     View {
@@ -416,6 +417,8 @@ internal fun ViewContainer<*, *>.BusChatGlassBackdrop(
             right(busChatPx(0f))
             height(BusChatTokens.glassHeight)
             touchEnable(false)
+            opacity(if (visible()) 1f else 0f)
+            animation(Animation.easeInOut(0.18f), if (visible()) 1f else 0f)
             backgroundLinearGradient(
                 Direction.TO_BOTTOM,
                 ColorStop(glass.opacity(1f), 0f),

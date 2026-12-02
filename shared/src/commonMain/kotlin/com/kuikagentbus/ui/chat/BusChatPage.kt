@@ -26,6 +26,19 @@ import com.kuikagentbus.data.storage.createDshLocalStore
 import com.kuikagentbus.platform.currentTimeMillis
 import com.kuikagentbus.theme.DshColorTokens
 import com.kuikagentbus.ui.dshTopInset
+import com.kuikagentbus.ui.guide.GuideContent
+import com.kuikagentbus.ui.guide.GuideFailure
+import com.kuikagentbus.ui.guide.GuideFrame
+import com.kuikagentbus.ui.guide.GuideHost
+import com.kuikagentbus.ui.guide.GuideHole
+import com.kuikagentbus.ui.guide.GuideHoleShape
+import com.kuikagentbus.ui.guide.GuideOverlay
+import com.kuikagentbus.ui.guide.GuideSessionStore
+import com.kuikagentbus.ui.guide.GuideState
+import com.kuikagentbus.ui.guide.agentbus.AgentBusGuideEvent
+import com.kuikagentbus.ui.guide.agentbus.AgentBusGuideEffect
+import com.kuikagentbus.ui.guide.agentbus.AgentBusGuideState
+import com.kuikagentbus.ui.guide.agentbus.AgentBusGuideStore
 import com.kuikagentbus.ui.home.BusAgentVisuals
 import com.kuikagentbus.ui.home.BusApprovalPhase
 import com.kuikagentbus.ui.home.BusApprovalRequestState
@@ -70,7 +83,10 @@ import com.tencent.kuikly.core.views.List
 import com.tencent.kuikly.core.views.ListView
 import com.tencent.kuikly.core.views.Text
 import com.tencent.kuikly.core.views.TextAreaView
+import com.tencent.kuikly.core.views.DivView
 import com.tencent.kuikly.core.views.View
+import com.tencent.kuikly.core.base.event.didDisappear
+import com.tencent.kuikly.core.base.event.layoutFrameDidChange
 
 /**
  * 任务详情 / 对话页
@@ -104,10 +120,6 @@ private sealed class BusChatFeedItem {
 
     data object Streaming : BusChatFeedItem() {
         override val key: String = "streaming"
-    }
-
-    data class Approval(val request: BusChatPendingRequest) : BusChatFeedItem() {
-        override val key: String = "approval-${request.requestId}"
     }
 
     data class Artifact(val artifact: BusChatArtifact) : BusChatFeedItem() {
@@ -181,6 +193,7 @@ internal class BusChatPage : BasePager() {
     private var approvalState by observable(BusApprovalRequestState(""))
     private var approvalDecision by observable<Boolean?>(null)
     private var approvalExpanded by observable(false)
+    private var approvalReplying by observable(false)
     private var requestBusyId by observable("")
     private var requestError by observable("")
     private var answerSelection by observable<Map<String, List<String>>>(emptyMap())
@@ -206,6 +219,7 @@ internal class BusChatPage : BasePager() {
     private var stepIndex by observable(0)
     private var stepTitle by observable("")
     private var atBottom by observable(true)
+    private var topFadeVisible by observable(false)
     private var toast by observable("")
     private val stepTools by observableList<DshMessage>()
 
@@ -263,6 +277,7 @@ internal class BusChatPage : BasePager() {
 
     private var chatSource: ConversationSource? = null
     private var inputView: TextAreaView? = null
+    private var approvalInputView: TextAreaView? = null
     private var chatListRef: ViewRef<ListView<*, *>>? = null
     private var alive = true
     private var lastFetchAt = 0L
@@ -270,6 +285,12 @@ internal class BusChatPage : BasePager() {
     private var historyPageGeneration = 0L
     private var lastStatus = ""
     private var runningRound = 0L
+    private var guideMock by observable(false)
+    private var guideSessionId = ""
+    private var guideHost: GuideHost? = null
+    private var unsubscribeGuide: (() -> Unit)? = null
+    private var guideRevision by observable(0)
+    private var guideApprovalCardRef: ViewRef<DivView>? = null
 
     override fun created() {
         super.created()
@@ -278,81 +299,95 @@ internal class BusChatPage : BasePager() {
         bridgeModule = runCatching { acquireModule<BridgeModule>(BridgeModule.MODULE_NAME) }.getOrNull()
         getBackPressHandler().addCallback(object : BackPressCallback() {
             override fun handleOnBackPressed() {
-                when {
-                    // 产物整页在最上层，返回先关它
-                    showArtifacts -> showArtifacts = false
-                    showNewProjectDialog -> showNewProjectDialog = false
-                    showChatConsent -> showChatConsent = false
-                    showAutoApproveConfirm -> showAutoApproveConfirm = false
-                    showDeleteConfirm -> showDeleteConfirm = false
-                    showMenu -> showMenu = false
-                    // 单步详情返回上一层列表，而不是直接关掉整个面板
-                    sheet == BusChatSheetKind.STEP_DETAIL -> sheet = BusChatSheetKind.STEPS
-                    sheet != BusChatSheetKind.NONE -> sheet = BusChatSheetKind.NONE
-                    // 键盘还开着时先收键盘；系统通常已经吃掉第一下 back，
-                    // 所以这里用「键盘高度」而不是焦点判断，避免再空按一次
-                    keyboardHeight > 0f -> inputView?.blur()
-                    else -> close()
-                }
+                this@BusChatPage.handleBackPressed()
             }
         })
         val params = pageData.params
-        taskId = params.optString("taskId")
-        computerAgentId = params.optString("agentId")
-        hostId = params.optString("hostId")
-        taskUpdatedAt = params.optString("updatedAt")
-        sourceKind = params.optString("source")
-        connectorId = params.optString("connectorId")
-        agentKey = params.optString("agentKey")
-        agentName = params.optString("agentName")
-        hostName = params.optString("hostName")
-        val databaseDir = params.optString("databaseDir")
-        store = if (databaseDir.isBlank()) {
-            null
+        guideMock = params.optString("guideMock") == "1"
+        guideSessionId = params.optString("guideSessionId")
+        val source: ConversationSource = if (guideMock) {
+            taskId = MOCK_CONVERSATION_TASK_ID
+            computerAgentId = MOCK_CONVERSATION_AGENT_ID
+            hostId = ""
+            taskUpdatedAt = ""
+            sourceKind = "mock"
+            connectorId = ""
+            agentKey = "guide-mock"
+            agentName = "Guide Agent"
+            hostName = "Mock 对话"
+            projectPath = ""
+            projectName = "agentbus"
+            projectsRoot = ""
+            modelId = "Mock"
+            effort = "standard"
+            autoApprove = false
+            canAutoApprove = false
+            title = "演示审批任务"
+            controllable = true
+            store = null
+            localHidden = null
+            MockConversationSource(pagerId = pagerId)
         } else {
-            runCatching { createDshLocalStore("$databaseDir/dsh.db", null) }.getOrNull()
-        }
-        localHidden = store?.let { BusLocalHiddenTasks(DshLocalBusSnapshotCache(it)) }
-        projectPath = params.optString("projectPath")
-        projectName = params.optString("projectName")
-        projectsRoot = params.optString("projectsRoot")
-        modelId = params.optString("model")
-        effort = params.optString("effort")
-        autoApprove = params.optString("autoApprove") == "true"
-        canAutoApprove = params.optString("canAutoApprove") == "true"
-        // 草稿态一律用「新建任务」，不沿用列表里带过来的旧标题
-        title = if (taskId.isEmpty()) "新建任务" else params.optString("title").ifBlank { "对话" }
-        controllable = params.optString("controllable") != "false"
+            taskId = params.optString("taskId")
+            computerAgentId = params.optString("agentId")
+            hostId = params.optString("hostId")
+            taskUpdatedAt = params.optString("updatedAt")
+            sourceKind = params.optString("source")
+            connectorId = params.optString("connectorId")
+            agentKey = params.optString("agentKey")
+            agentName = params.optString("agentName")
+            hostName = params.optString("hostName")
+            val databaseDir = params.optString("databaseDir")
+            store = if (databaseDir.isBlank()) {
+                null
+            } else {
+                runCatching { createDshLocalStore("$databaseDir/dsh.db", null) }.getOrNull()
+            }
+            localHidden = store?.let { BusLocalHiddenTasks(DshLocalBusSnapshotCache(it)) }
+            projectPath = params.optString("projectPath")
+            projectName = params.optString("projectName")
+            projectsRoot = params.optString("projectsRoot")
+            modelId = params.optString("model")
+            effort = params.optString("effort")
+            autoApprove = params.optString("autoApprove") == "true"
+            canAutoApprove = params.optString("canAutoApprove") == "true"
+            // 草稿态一律用「新建任务」，不沿用列表里带过来的旧标题
+            title = if (taskId.isEmpty()) "新建任务" else params.optString("title").ifBlank { "对话" }
+            controllable = params.optString("controllable") != "false"
 
-        val relay = acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME)
-        if (hostId.isBlank()) {
-            hostId = runCatching { store?.loadRelayProfile()?.hostId }.getOrNull().orEmpty()
-                .ifBlank { runCatching { relay.status().hostId }.getOrNull().orEmpty() }
-                .ifBlank { computerAgentId }
-        }
-        // 首页离线时用的是本机快照缓存；新建任务页也要能读到同一份，
-        // 否则实时快照为空就会出现「首页有 Agent、选择器里一个都没有」
-        val cachedHostIds = listOf(
-            hostId,
-            runCatching { store?.loadRelayProfile()?.hostId }.getOrNull().orEmpty(),
-            computerAgentId,
-        ).filter { it.isNotBlank() }.distinct()
-        val chatCache = store?.let { local ->
-            BusCache(DshLocalBusSnapshotCache(local), nowIso = { BusCommands.createdAt() })
-        }
-        val source: ConversationSource = BusChatSource(relay, pagerId) {
-            chatCache?.let { cache ->
-                cachedHostIds.firstNotNullOfOrNull { cache.load(it)?.snapshot?.toString() }
+            val relay = acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME)
+            if (hostId.isBlank()) {
+                hostId = runCatching { store?.loadRelayProfile()?.hostId }.getOrNull().orEmpty()
+                    .ifBlank { runCatching { relay.status().hostId }.getOrNull().orEmpty() }
+                    .ifBlank { computerAgentId }
+            }
+            // 首页离线时用的是本机快照缓存；新建任务页也要能读到同一份，
+            // 否则实时快照为空就会出现「首页有 Agent、选择器里一个都没有」
+            val cachedHostIds = listOf(
+                hostId,
+                runCatching { store?.loadRelayProfile()?.hostId }.getOrNull().orEmpty(),
+                computerAgentId,
+            ).filter { it.isNotBlank() }.distinct()
+            val chatCache = store?.let { local ->
+                BusCache(DshLocalBusSnapshotCache(local), nowIso = { BusCommands.createdAt() })
+            }
+            BusChatSource(relay, pagerId) {
+                chatCache?.let { cache ->
+                    cachedHostIds.firstNotNullOfOrNull { cache.load(it)?.snapshot?.toString() }
+                }
             }
         }
         chatSource = source
         computerOnline = source.isConnected()
-        relay.subscribe { state ->
-            if (!alive) return@subscribe
-            setTimeout(pagerId, 0) {
-                if (alive) applyComputerOnline(state.phase == DshRelayPhase.READY)
+        if (!guideMock) {
+            acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME).subscribe { state ->
+                if (!alive) return@subscribe
+                setTimeout(pagerId, 0) {
+                    if (alive) applyComputerOnline(state.phase == DshRelayPhase.READY)
+                }
             }
         }
+        setupGuideHost()
         agents.clear()
         agents.addAll(source.agents())
         // 首页没给 Agent 时选第一个可启动的；给了就把它作为默认选中
@@ -407,8 +442,34 @@ internal class BusChatPage : BasePager() {
         syncSystemBarsDim()
     }
 
+    override fun pageDidAppear() {
+        super.pageDidAppear()
+        if (guideMock && guideSessionId == AgentBusGuideStore.session.sessionId &&
+            AgentBusGuideStore.session.state === AgentBusGuideState.OpeningMockChat
+        ) {
+            AgentBusGuideStore.dispatch(AgentBusGuideEvent.MockChatOpened)
+        }
+        guideHost?.onPageAppeared()
+    }
+
     override fun pageWillDestroy() {
         alive = false
+        if (guideMock && guideSessionId == AgentBusGuideStore.session.sessionId) {
+            when (AgentBusGuideStore.session.state) {
+                AgentBusGuideState.OpeningMockChat,
+                is AgentBusGuideState.MockChatWaiting,
+                is AgentBusGuideState.MockChatInteracting,
+                is AgentBusGuideState.MockChatRejected,
+                is AgentBusGuideState.MockChatApproved,
+                -> AgentBusGuideStore.dispatch(AgentBusGuideEvent.Skip)
+                else -> Unit
+            }
+        }
+        unsubscribeGuide?.invoke()
+        unsubscribeGuide = null
+        guideHost?.onPageWillDestroy()
+        guideHost = null
+        guideApprovalCardRef = null
         invalidateHistory()
         chatSource = null
         inputFocused = false
@@ -422,6 +483,130 @@ internal class BusChatPage : BasePager() {
                 .setNavigationBarColor(0x00000000L, themeColors.isDark)
         }
         super.pageWillDestroy()
+    }
+
+    private fun setupGuideHost() {
+        guideHost = GuideHost(
+            pagerId = pagerId,
+            pageScope = "chat",
+            page = { guidePageFrame() },
+            sessionId = guideSessionId,
+            isOverlayVisible = {
+                val state = AgentBusGuideStore.session.state
+                state is AgentBusGuideState.MockChatWaiting ||
+                    state is AgentBusGuideState.MockChatRejected ||
+                    state is AgentBusGuideState.MockChatApproved
+            },
+            isTargetVisible = {
+                val state = AgentBusGuideStore.session.state
+                state is AgentBusGuideState.MockChatWaiting ||
+                    state is AgentBusGuideState.MockChatRejected
+            },
+            onSkip = { AgentBusGuideStore.dispatch(AgentBusGuideEvent.Skip) },
+        ).apply {
+            onChanged = {
+                guideRevision++
+                val state = GuideSessionStore.session.state
+                if (state is GuideState.Failed) {
+                    showToast(
+                        when (state.reason) {
+                            GuideFailure.TargetTimeout -> "引导目标没有出现，请重试"
+                            GuideFailure.TargetLost -> "引导目标已变化，请重试"
+                        },
+                    )
+                }
+            }
+        }
+        unsubscribeGuide = AgentBusGuideStore.observe {
+            guideRevision++
+            guideHost?.refresh()
+        }
+    }
+
+    private fun guidePageFrame(): GuideFrame = GuideFrame(
+        x = 0f,
+        y = 0f,
+        width = pagerData.pageViewWidth,
+        height = pagerData.pageViewHeight,
+    )
+
+    private fun guideContent(): GuideContent = when (AgentBusGuideStore.session.state) {
+        is AgentBusGuideState.MockChatWaiting -> GuideContent(
+            title = "在这里处理电脑的请求",
+            body = "这是演示数据。选择允许范围并批准，看看任务如何继续运行。",
+            primaryLabel = "我来试试",
+            secondaryLabel = "跳过引导",
+            step = 2,
+        )
+        is AgentBusGuideState.MockChatRejected -> GuideContent(
+            title = "这次没有批准",
+            body = AgentBusGuideStore.session.approvalError
+                ?: "你可以重试审批，或跳过引导。",
+            primaryLabel = "重试审批",
+            secondaryLabel = "跳过引导",
+            step = 2,
+        )
+        is AgentBusGuideState.MockChatApproved -> GuideContent(
+            title = "审批已提交",
+            body = "演示任务已进入运行状态，稍后会完成。接下来回到首页看看新建任务入口。",
+            primaryLabel = "返回首页",
+            secondaryLabel = "跳过引导",
+            step = 2,
+        )
+        else -> GuideContent("", "", "", "")
+    }
+
+    private fun advanceGuide() {
+        when (AgentBusGuideStore.session.state) {
+            is AgentBusGuideState.MockChatWaiting -> AgentBusGuideStore.dispatch(AgentBusGuideEvent.TryInteractive)
+            is AgentBusGuideState.MockChatRejected -> AgentBusGuideStore.dispatch(AgentBusGuideEvent.ShowApprovalCard)
+            is AgentBusGuideState.MockChatApproved -> {
+                AgentBusGuideStore.dispatch(AgentBusGuideEvent.ReturnHomeRequested)
+                close()
+            }
+            else -> Unit
+        }
+    }
+
+    private fun skipGuideFromMockPage() {
+        val ownsGuide = guideMock && guideSessionId == AgentBusGuideStore.session.sessionId
+        val effect = AgentBusGuideStore.dispatch(AgentBusGuideEvent.Skip)
+        if (ownsGuide && effect == AgentBusGuideEffect.CloseMockPage) close()
+    }
+
+    private fun registerGuideApprovalCard(ref: ViewRef<DivView>) {
+        guideApprovalCardRef = ref
+        guideHost?.registerAnchor(
+            id = "chat.approvalCard",
+            ref = ref,
+            shape = GuideHoleShape.RoundedRect(radius = busChatPx(16f), padding = 0f),
+            padding = busChatPx(6f),
+        )
+    }
+
+    private fun handleBackPressed() {
+        if (guideMock && guideSessionId == AgentBusGuideStore.session.sessionId &&
+            AgentBusGuideStore.session.state is AgentBusGuideState.MockChatInteracting
+        ) {
+            AgentBusGuideStore.dispatch(AgentBusGuideEvent.ShowApprovalCard)
+            return
+        }
+        if (guideMock && guideHost?.onBackPressed() == true) {
+            if (AgentBusGuideStore.session.state is AgentBusGuideState.Skipped) close()
+            return
+        }
+        when {
+            showArtifacts -> showArtifacts = false
+            showNewProjectDialog -> showNewProjectDialog = false
+            showChatConsent -> showChatConsent = false
+            showAutoApproveConfirm -> showAutoApproveConfirm = false
+            showDeleteConfirm -> showDeleteConfirm = false
+            showMenu -> showMenu = false
+            sheet == BusChatSheetKind.STEP_DETAIL -> sheet = BusChatSheetKind.STEPS
+            sheet != BusChatSheetKind.NONE -> sheet = BusChatSheetKind.NONE
+            keyboardHeight > 0f -> inputView?.blur()
+            else -> close()
+        }
     }
 
     private fun syncNavigationBarColor() {
@@ -438,6 +623,7 @@ internal class BusChatPage : BasePager() {
             showChatConsent ||
             showAutoApproveConfirm ||
             showDeleteConfirm ||
+            guideHost?.showsOverlay == true ||
             sheet != BusChatSheetKind.NONE
 
     private fun syncSystemBarsDim() {
@@ -535,7 +721,7 @@ internal class BusChatPage : BasePager() {
         refreshFeed()
     }
 
-    /** 把消息、提示、流式行、审批卡与产物卡重算成一组可落底的行 */
+    /** 把消息、提示、流式行与产物卡重算成一组可落底的行；待处理卡独立浮在底部 */
     private fun refreshFeed() {
         val next = ArrayList<BusChatFeedItem>(chatRows.size + 5)
         if (hasMore) next += BusChatFeedItem.Hint
@@ -552,9 +738,8 @@ internal class BusChatPage : BasePager() {
                 }
             next += BusChatFeedItem.MessageRow(row, delivery)
         }
-        if (isRunning()) next += BusChatFeedItem.Streaming
-        val request = pendingRequest
-        if (request != null && showApprovalCard()) next += BusChatFeedItem.Approval(request)
+        // 真实会话结束时移除末尾运行行；Mock 不追加运行行
+        if (isRunning() && !guideMock) next += BusChatFeedItem.Streaming
         artifacts.take(2).forEach { next += BusChatFeedItem.Artifact(it) }
         feedRows.diffUpdate(next)
         // observableList 的增删在 vbind 里不一定能当标量跟踪，单独落一个布尔值
@@ -701,17 +886,25 @@ internal class BusChatPage : BasePager() {
             if (requestChanged || (contentChanged && observed.phase == BusApprovalPhase.Pending)) {
                 approvalDecision = null
                 approvalExpanded = false
+                approvalReplying = false
                 // 同 requestId 的内容变化不解锁，旧回执到达前仍只允许一条在途
                 requestError = ""
-                answerSelection = busApprovalSeedSelection(item.key, item.questions, emptyMap())
+                answerSelection = if (guideMock) emptyMap() else {
+                    busApprovalSeedSelection(item.key, item.questions, emptyMap())
+                }
             } else {
                 if (observed.phase in setOf(BusApprovalPhase.DesktopHandled, BusApprovalPhase.Invalid)) {
                     approvalDecision = null
                     approvalExpanded = false
+                    approvalReplying = false
                     requestError = ""
                     answerSelection = emptyMap()
                 }
-                answerSelection = busApprovalSeedSelection(item.key, item.questions, answerSelection)
+                answerSelection = if (guideMock) {
+                    answerSelection
+                } else {
+                    busApprovalSeedSelection(item.key, item.questions, answerSelection)
+                }
             }
             if (atBottom) scrollToBottom()
         } else if (authoritative && pendingRequest != null) {
@@ -722,6 +915,7 @@ internal class BusChatPage : BasePager() {
             if (observed.phase in setOf(BusApprovalPhase.DesktopHandled, BusApprovalPhase.Invalid)) {
                 answerSelection = emptyMap()
                 approvalExpanded = false
+                approvalReplying = false
             }
         }
         refreshFeed()
@@ -843,6 +1037,7 @@ internal class BusChatPage : BasePager() {
         val previous = lastListOffsetY
         lastListOffsetY = offsetY
         lastContentHeight = contentHeight
+        topFadeVisible = offsetY > 1f
         atBottom = offsetY + viewHeight >= contentHeight - busChatPx(24f)
         // 手指或嵌套滚动上翻都取消贴底；可视区被键盘/输入框挤矮时 offset 不变，不算离开
         if (offsetY < previous - 1f) {
@@ -877,6 +1072,14 @@ internal class BusChatPage : BasePager() {
         if (reported <= 0f) return 0f
         val native = bridgeModule?.imeInsetBottom() ?: -1f
         return if (native > 0f) native else reported
+    }
+
+    private fun updateKeyboardHeight(reported: Float) {
+        keyboardHeight = fullKeyboardInset(reported)
+        if (pinToBottom) {
+            val token = ++bottomScrollToken
+            setTimeout(pagerId, 120) { settleToBottom(token) }
+        }
     }
 
     /** 打开输入类浮层前先让出键盘，并记住来的时候输入框有没有焦点 */
@@ -1325,6 +1528,7 @@ internal class BusChatPage : BasePager() {
     private fun clearDraft() {
         draft = ""
         inputView?.setText("")
+        approvalInputView?.setText("")
     }
 
     private fun clearStaged() {
@@ -1392,12 +1596,15 @@ internal class BusChatPage : BasePager() {
     }
 
     private fun toggleAnswer(questionId: String, label: String) {
+        if (guideMock) AgentBusGuideStore.dispatch(AgentBusGuideEvent.TryInteractive)
         val request = pendingRequest ?: return
         val item = busChatApprovalItem(taskId, request)
         val question = item.questions.firstOrNull { it.id == questionId } ?: return
         val key = busApprovalSelectionKey(item.key, questionId)
         val next = busApprovalToggleOption(question, answerSelection[key].orEmpty(), label)
         answerSelection = answerSelection + (key to next)
+        approvalReplying = false
+        approvalInputView?.blur()
     }
 
     private fun toggleApprovalDetail() {
@@ -1407,9 +1614,10 @@ internal class BusChatPage : BasePager() {
     private fun focusCustomReply() {
         if (!busApprovalCanAnswer(approvalState.phase)) return
         sheet = BusChatSheetKind.NONE
-        inputView?.setText(draft)
+        inputView?.blur()
+        approvalReplying = true
         setTimeout(pagerId, 80) {
-            if (alive) inputView?.focus()
+            if (alive) approvalInputView?.focus()
         }
     }
 
@@ -1438,6 +1646,10 @@ internal class BusChatPage : BasePager() {
         requestBusyId = request.requestId
         requestError = ""
         val attempt = submitting.attempt
+        val guideSessionId = this@BusChatPage.guideSessionId
+        val guideStepId = AgentBusGuideStore.session.stepId
+        val guideGeneration = AgentBusGuideStore.session.generation
+        if (guideMock) AgentBusGuideStore.dispatch(AgentBusGuideEvent.TryInteractive)
         val sentAnswers = when {
             !allow -> emptyMap()
             quickQuestion != null -> answers
@@ -1458,6 +1670,16 @@ internal class BusChatPage : BasePager() {
             approvalState = finished
             busApprovalNotice(latest, finished)?.let(::showToast)
             if (!ok) {
+                if (guideMock) {
+                    AgentBusGuideStore.dispatch(
+                        AgentBusGuideEvent.MockApprovalFailed(
+                            guideSessionId,
+                            guideStepId,
+                            guideGeneration,
+                            message.ifBlank { "发送失败，请重试" },
+                        ),
+                    )
+                }
                 requestError = if (finished.phase == BusApprovalPhase.Invalid) {
                     ""
                 } else {
@@ -1468,6 +1690,11 @@ internal class BusChatPage : BasePager() {
             }
             approvalDecision = allow
             answerSelection = emptyMap()
+            if (guideMock) {
+                AgentBusGuideStore.dispatch(
+                    AgentBusGuideEvent.MockApprovalSucceeded(guideSessionId, guideStepId, guideGeneration),
+                )
+            }
             refreshFeed()
             setTimeout(pagerId, 800) {
                 fetchMessages(force = true)
@@ -2029,10 +2256,7 @@ internal class BusChatPage : BasePager() {
                                             )
                                         }
                                     }
-                                    vforLazy(
-                                        { this@BusChatPage.feedRows },
-                                        maxLoadItem = 80,
-                                    ) { item, index, _ ->
+                                    fun ViewContainer<*, *>.renderFeedRow(item: BusChatFeedItem, index: Int) {
                                         View {
                                             attr {
                                                 flexDirectionColumn()
@@ -2061,7 +2285,9 @@ internal class BusChatPage : BasePager() {
                                                     palette = palette,
                                                     contentWidth = pageWidth - BusChatTokens.pageSide * 2f,
                                                     streaming = {
-                                                        this@BusChatPage.isRunning() &&
+                                                        // Mock 每次返回完整消息，不把它误判为同一条消息的增量流
+                                                        !this@BusChatPage.guideMock &&
+                                                            this@BusChatPage.isRunning() &&
                                                             item.row is BusChatRow.Message &&
                                                             item.row.message.role == com.kuikagentbus.data.message.DshMessageRole.ASSISTANT &&
                                                             item.row.key == this@BusChatPage.chatRows.lastOrNull()?.key
@@ -2098,26 +2324,6 @@ internal class BusChatPage : BasePager() {
                                                 is BusChatFeedItem.Streaming ->
                                                     BusChatStreamingLine(palette, "正在执行命令")
 
-                                                is BusChatFeedItem.Approval -> BusChatApprovalCard(
-                                                    palette = palette,
-                                                    taskId = this@BusChatPage.taskId,
-                                                    request = item.request,
-                                                    phase = { this@BusChatPage.approvalState.phase },
-                                                    decision = { this@BusChatPage.approvalDecision },
-                                                    selection = { this@BusChatPage.answerSelection },
-                                                    expanded = { this@BusChatPage.approvalExpanded },
-                                                    busy = { this@BusChatPage.requestBusyId.isNotEmpty() },
-                                                    error = { this@BusChatPage.requestError },
-                                                    onToggleOption = { qid, label ->
-                                                        this@BusChatPage.toggleAnswer(qid, label)
-                                                    },
-                                                    onAnswer = { allow, answers ->
-                                                        this@BusChatPage.answerRequest(allow, answers)
-                                                    },
-                                                    onCustomReply = { this@BusChatPage.focusCustomReply() },
-                                                    onToggleDetail = { this@BusChatPage.toggleApprovalDetail() },
-                                                )
-
                                                 is BusChatFeedItem.Artifact -> BusChatArtifactCard(
                                                     palette = palette,
                                                     artifact = item.artifact,
@@ -2127,6 +2333,12 @@ internal class BusChatPage : BasePager() {
                                                 )
                                             }
                                         }
+                                    }
+                                    vforLazy(
+                                        { this@BusChatPage.feedRows },
+                                        maxLoadItem = 80,
+                                    ) { item, index, _ ->
+                                        renderFeedRow(item, index)
                                     }
                                 }
                             }
@@ -2156,92 +2368,152 @@ internal class BusChatPage : BasePager() {
                                 }
                             }
                         }
-                    }
-                    BusChatComposer(
-                            palette = palette,
-                            draft = { this@BusChatPage.draft },
-                            placeholder = {
-                                when {
-                                    this@BusChatPage.directReplyPending() -> "请直接回复…"
-                                    this@BusChatPage.isRunning() -> BUS_CHAT_PLACEHOLDER_RUNNING
-                                    this@BusChatPage.taskId.isEmpty() -> "描述你要做的事…"
-                                    else -> BUS_CHAT_PLACEHOLDER_IDLE
-                                }
-                            },
-                            running = { this@BusChatPage.isRunning() },
-                            access = { this@BusChatPage.composerAccess() },
-                            sending = { this@BusChatPage.sending },
-                            modelLabel = { this@BusChatPage.modelLabel() },
-                            showModel = { this@BusChatPage.modelSelectionAvailable },
-                            workspaceLabel = {
-                                if (this@BusChatPage.workspacePicked) this@BusChatPage.workspaceLabel()
-                                else ""
-                            },
-                            agentName = {
-                                if (this@BusChatPage.agentPicked) this@BusChatPage.agentName else ""
-                            },
-                            agentAvatar = this@BusChatPage.avatarAsset(),
-                            draftMode = { this@BusChatPage.taskId.isEmpty() },
-                            keyboardUp = { this@BusChatPage.keyboardHeight > 0f },
-                            showAutoApprove = {
-                                busChatCanShowAutoApprove(
-                                    canAutoApprove = this@BusChatPage.canAutoApprove,
-                                    hasProject = this@BusChatPage.projectPath.isNotBlank(),
-                                )
-                            },
-                            autoApprove = { this@BusChatPage.stagedAutoApproveValue() },
-                            onDraftChange = {
-                                this@BusChatPage.draft = it
-                                // 输入框换行长高会把正文区顶矮；原来就在底部就继续贴底
-                                // 一次输入只保留最后一组落底，避免每个字符都排队滚一次
-                                if (this@BusChatPage.pinToBottom) {
-                                    val token = ++this@BusChatPage.bottomScrollToken
-                                    setTimeout(pagerId, 80) {
-                                        this@BusChatPage.settleToBottom(token)
-                                    }
-                                }
-                            },
-                            onPlus = { this@BusChatPage.openAttach() },
-                            onModel = { this@BusChatPage.openSheet(BusChatSheetKind.MODEL) },
-                            onAutoApprove = {
-                                val next = !this@BusChatPage.stagedAutoApproveValue()
-                                if (next && !this@BusChatPage.autoApproveExplained) {
-                                    this@BusChatPage.showAutoApproveConfirm = true
-                                } else {
-                                    this@BusChatPage.stagedAutoApprove = next
-                                    this@BusChatPage.showToast(
-                                        if (next) "自动批准已开，随下一条消息发出"
-                                        else "自动批准已关，随下一条消息发出",
+                    // 待处理请求接管底部交互：卡片不随消息流滚动，也不叠在输入框上方
+                    vif({
+                        this@BusChatPage.pendingRequest != null &&
+                            this@BusChatPage.showApprovalCard()
+                    }) {
+                        val request = this@BusChatPage.pendingRequest ?: return@vif
+                        View {
+                            attr {
+                                absolutePositionAllZero()
+                                zIndex(50)
+                                flexDirectionColumn()
+                                justifyContentFlexEnd()
+                                paddingTop(inset + BusChatTokens.headerHeight)
+                                marginBottom(this@BusChatPage.keyboardHeight)
+                            }
+                            event { click { this@BusChatPage.approvalInputView?.blur() } }
+                            View {
+                                ref { this@BusChatPage.registerGuideApprovalCard(it) }
+                                attr {
+                                    marginLeft(BusChatTokens.pageSide)
+                                    marginRight(BusChatTokens.pageSide)
+                                    marginBottom(
+                                        if (this@BusChatPage.keyboardHeight > 0f) busChatPx(8f)
+                                        else maxOf(BusChatTokens.composerBottom, pagerData.safeAreaInsets.bottom)
                                     )
                                 }
-                            },
-                            onWorkspace = { this@BusChatPage.openSheet(BusChatSheetKind.WORKSPACE) },
-                            onAgentPick = { this@BusChatPage.openSheet(BusChatSheetKind.AGENT) },
-                            onSend = { this@BusChatPage.send() },
-                            onStop = { this@BusChatPage.stop() },
-                            keyboardHeight = { this@BusChatPage.keyboardHeight },
-                            onKeyboardHeightChange = { reported ->
-                                this@BusChatPage.keyboardHeight =
-                                    this@BusChatPage.fullKeyboardInset(reported)
-                                if (this@BusChatPage.pinToBottom) {
-                                    val token = ++this@BusChatPage.bottomScrollToken
-                                    setTimeout(pagerId, 120) {
-                                        this@BusChatPage.settleToBottom(token)
+                                event {
+                                    layoutFrameDidChange { frame ->
+                                        this@BusChatPage.guideHost?.onAnchorLayoutChanged(
+                                            id = "chat.approvalCard",
+                                            frame = frame,
+                                        )
+                                    }
+                                    didDisappear {
+                                        this@BusChatPage.guideHost?.onAnchorDisappeared("chat.approvalCard")
                                     }
                                 }
-                            },
-                            onInputFocusChange = { this@BusChatPage.inputFocused = it },
-                            onBackgroundTap = { this@BusChatPage.inputView?.blur() },
-                            pendingImages = { this@BusChatPage.pendingImages.toList() },
-                            onRemovePendingImage = { this@BusChatPage.removePendingImage(it) },
-                            onRetryPendingImage = { this@BusChatPage.retryPendingImage(it) },
-                            inputRef = { this@BusChatPage.inputView = it },
-                        )
+                                BusChatApprovalCard(
+                                    palette = palette,
+                                    taskId = this@BusChatPage.taskId,
+                                    request = request,
+                                    phase = { this@BusChatPage.approvalState.phase },
+                                    decision = { this@BusChatPage.approvalDecision },
+                                    selection = { this@BusChatPage.answerSelection },
+                                    expanded = { this@BusChatPage.approvalExpanded },
+                                    replying = { this@BusChatPage.approvalReplying },
+                                    busy = { this@BusChatPage.requestBusyId.isNotEmpty() },
+                                    error = { this@BusChatPage.requestError },
+                                    draft = { this@BusChatPage.draft },
+                                    onToggleOption = { qid, label ->
+                                        this@BusChatPage.toggleAnswer(qid, label)
+                                    },
+                                    onAnswer = { allow, answers ->
+                                        this@BusChatPage.answerRequest(allow, answers)
+                                    },
+                                    onCustomReply = { this@BusChatPage.focusCustomReply() },
+                                    onToggleDetail = { this@BusChatPage.toggleApprovalDetail() },
+                                    onDraftChange = { this@BusChatPage.draft = it },
+                                    onSend = { this@BusChatPage.send() },
+                                    onKeyboardHeightChange = { this@BusChatPage.updateKeyboardHeight(it) },
+                                    onInputFocusChange = { this@BusChatPage.inputFocused = it },
+                                    inputRef = { this@BusChatPage.approvalInputView = it },
+                                )
+                            }
+                        }
+                    }
+                }
+                vif({ !this@BusChatPage.showApprovalCard() }) {
+                    BusChatComposer(
+                        palette = palette,
+                        draft = { this@BusChatPage.draft },
+                        placeholder = {
+                            when {
+                                this@BusChatPage.directReplyPending() -> "请直接回复…"
+                                this@BusChatPage.isRunning() -> BUS_CHAT_PLACEHOLDER_RUNNING
+                                this@BusChatPage.taskId.isEmpty() -> "描述你要做的事…"
+                                else -> BUS_CHAT_PLACEHOLDER_IDLE
+                            }
+                        },
+                        running = { this@BusChatPage.isRunning() },
+                        access = { this@BusChatPage.composerAccess() },
+                        sending = { this@BusChatPage.sending },
+                        modelLabel = { this@BusChatPage.modelLabel() },
+                        showModel = { this@BusChatPage.modelSelectionAvailable },
+                        workspaceLabel = {
+                            if (this@BusChatPage.workspacePicked) this@BusChatPage.workspaceLabel()
+                            else ""
+                        },
+                        agentName = {
+                            if (this@BusChatPage.agentPicked) this@BusChatPage.agentName else ""
+                        },
+                        agentAvatar = this@BusChatPage.avatarAsset(),
+                        draftMode = { this@BusChatPage.taskId.isEmpty() },
+                        keyboardUp = { this@BusChatPage.keyboardHeight > 0f },
+                        showAutoApprove = {
+                            busChatCanShowAutoApprove(
+                                canAutoApprove = this@BusChatPage.canAutoApprove,
+                                hasProject = this@BusChatPage.projectPath.isNotBlank(),
+                            )
+                        },
+                        autoApprove = { this@BusChatPage.stagedAutoApproveValue() },
+                        onDraftChange = {
+                            this@BusChatPage.draft = it
+                            // 输入框换行长高会把正文区顶矮；原来就在底部就继续贴底
+                            // 一次输入只保留最后一组落底，避免每个字符都排队滚一次
+                            if (this@BusChatPage.pinToBottom) {
+                                val token = ++this@BusChatPage.bottomScrollToken
+                                setTimeout(pagerId, 80) {
+                                    this@BusChatPage.settleToBottom(token)
+                                }
+                            }
+                        },
+                        onPlus = { this@BusChatPage.openAttach() },
+                        onModel = { this@BusChatPage.openSheet(BusChatSheetKind.MODEL) },
+                        onAutoApprove = {
+                            val next = !this@BusChatPage.stagedAutoApproveValue()
+                            if (next && !this@BusChatPage.autoApproveExplained) {
+                                this@BusChatPage.showAutoApproveConfirm = true
+                            } else {
+                                this@BusChatPage.stagedAutoApprove = next
+                                this@BusChatPage.showToast(
+                                    if (next) "自动批准已开，随下一条消息发出"
+                                    else "自动批准已关，随下一条消息发出",
+                                )
+                            }
+                        },
+                        onWorkspace = { this@BusChatPage.openSheet(BusChatSheetKind.WORKSPACE) },
+                        onAgentPick = { this@BusChatPage.openSheet(BusChatSheetKind.AGENT) },
+                        onSend = { this@BusChatPage.send() },
+                        onStop = { this@BusChatPage.stop() },
+                        keyboardHeight = { this@BusChatPage.keyboardHeight },
+                        onKeyboardHeightChange = { this@BusChatPage.updateKeyboardHeight(it) },
+                        onInputFocusChange = { this@BusChatPage.inputFocused = it },
+                        onBackgroundTap = { this@BusChatPage.inputView?.blur() },
+                        pendingImages = { this@BusChatPage.pendingImages.toList() },
+                        onRemovePendingImage = { this@BusChatPage.removePendingImage(it) },
+                        onRetryPendingImage = { this@BusChatPage.retryPendingImage(it) },
+                        inputRef = { this@BusChatPage.inputView = it },
+                    )
+                }
                 }
                 // 顶栏和渐隐挂页面根节点，top 才从物理屏幕顶部计算
                 BusChatGlassBackdrop(
                     palette = palette,
                     top = inset + BusChatTokens.headerHeight,
+                    visible = { this@BusChatPage.topFadeVisible },
                 )
                 BusChatHeader(
                     palette = palette,
@@ -2259,7 +2531,7 @@ internal class BusChatPage : BasePager() {
                     avatarAsset = this@BusChatPage.avatarAsset(),
                     avatarOnly = this@BusChatPage.avatarOnly(),
                     dimmed = { this@BusChatPage.sheet != BusChatSheetKind.NONE },
-                    onBack = { this@BusChatPage.close() },
+                    onBack = { this@BusChatPage.handleBackPressed() },
                     onMenu = { this@BusChatPage.showMenu = true },
                     onAgentTap = {},
                 )
@@ -2460,6 +2732,42 @@ internal class BusChatPage : BasePager() {
                         )
                     }
                 }
+                // 条件里带上 revision：showsOverlay 本身不可观察，
+                // 引导态变化要靠 revision 触发重新求值
+                vif({
+                    this@BusChatPage.guideRevision >= 0 &&
+                        this@BusChatPage.guideHost?.showsOverlay == true
+                }) {
+                    vbind({
+                        GuideChatOverlayBinding(
+                            revision = this@BusChatPage.guideRevision,
+                            width = this@BusChatPage.pagerData.pageViewWidth,
+                            height = this@BusChatPage.pagerData.pageViewHeight,
+                        )
+                    }) {
+                        val host = this@BusChatPage.guideHost ?: return@vbind
+                        GuideOverlay(
+                            content = this@BusChatPage.guideContent(),
+                            page = this@BusChatPage.guidePageFrame(),
+                            hole = host.hole,
+                            safeArea = this@BusChatPage.guidePageFrame().let { page ->
+                                val top = dshTopInset(
+                                    this@BusChatPage.pagerData.statusBarHeight,
+                                    this@BusChatPage.pagerData.safeAreaInsets.top,
+                                )
+                                GuideFrame(
+                                    page.x,
+                                    top,
+                                    page.width,
+                                    (page.bottom - top - this@BusChatPage.pagerData.safeAreaInsets.bottom)
+                                        .coerceAtLeast(0f),
+                                )
+                            },
+                            onPrimary = { this@BusChatPage.advanceGuide() },
+                            onSkip = { this@BusChatPage.skipGuideFromMockPage() },
+                        )
+                    }
+                }
                 // 浮层开合时同步系统栏明暗；放在最后还是不占位
                 vbind({ this@BusChatPage.overlayVisible() }) {
                     this@BusChatPage.syncSystemBarsDim()
@@ -2469,6 +2777,12 @@ internal class BusChatPage : BasePager() {
         }
     }
 }
+
+private data class GuideChatOverlayBinding(
+    val revision: Int,
+    val width: Float,
+    val height: Float,
+)
 
 private data class BusChatPageBinding(
     val dark: Boolean,

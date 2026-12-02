@@ -24,6 +24,7 @@ import com.tencent.kuikly.core.layout.FlexWrap
 import com.tencent.kuikly.core.base.BorderRectRadius
 import com.tencent.kuikly.core.base.BorderStyle
 import com.tencent.kuikly.core.base.BoxShadow
+import com.tencent.kuikly.core.base.Color
 import com.tencent.kuikly.core.base.ViewContainer
 import com.tencent.kuikly.core.base.attr.ImageUri
 import com.tencent.kuikly.core.directives.vif
@@ -33,6 +34,8 @@ import com.tencent.kuikly.core.views.RichText
 import com.tencent.kuikly.core.views.Scroller
 import com.tencent.kuikly.core.views.Span
 import com.tencent.kuikly.core.views.Text
+import com.tencent.kuikly.core.views.TextArea
+import com.tencent.kuikly.core.views.TextAreaView
 import com.tencent.kuikly.core.views.View
 
 /**
@@ -945,12 +948,19 @@ internal fun ViewContainer<*, *>.BusChatApprovalCard(
     decision: () -> Boolean?,
     selection: () -> Map<String, List<String>>,
     expanded: () -> Boolean,
+    replying: () -> Boolean,
     busy: () -> Boolean,
     error: () -> String,
+    draft: () -> String,
     onToggleOption: (String, String) -> Unit,
     onAnswer: (Boolean, Map<String, List<String>>) -> Unit,
     onCustomReply: () -> Unit,
     onToggleDetail: () -> Unit,
+    onDraftChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onKeyboardHeightChange: (Float) -> Unit,
+    onInputFocusChange: (Boolean) -> Unit,
+    inputRef: (TextAreaView) -> Unit,
 ) {
     val item = busChatApprovalItem(taskId, request)
     val quickSend = busApprovalQuickSend(item)
@@ -1130,6 +1140,47 @@ internal fun ViewContainer<*, *>.BusChatApprovalCard(
                     }
                 }
             }
+            vif({ directReply || replying() }) {
+                View {
+                    attr {
+                        minHeight(busChatPx(44f))
+                        marginTop(busChatPx(10f))
+                        paddingLeft(busChatPx(10f))
+                        paddingRight(busChatPx(10f))
+                        paddingTop(busChatPx(6f))
+                        paddingBottom(busChatPx(6f))
+                        borderRadius(busChatPx(12f))
+                        backgroundColor(palette.field)
+                        border(Border(1f, BorderStyle.SOLID, palette.line))
+                        flexDirectionRow()
+                        alignItemsFlexEnd()
+                    }
+                    TextArea {
+                        ref { viewRef -> viewRef.view?.let(inputRef) }
+                        attr {
+                            flex(1f)
+                            text(draft())
+                            minHeight(busChatPx(24f))
+                            maxHeight(busChatPx(80f))
+                            lineHeight(busChatPx(20f))
+                            fontSize(busChatPx(14f))
+                            color(palette.ink)
+                            placeholder("输入你的回复")
+                            placeholderColor(palette.faint)
+                            backgroundColor(Color(0x00000000))
+                        }
+                        event {
+                            textDidChange { onDraftChange(it.text) }
+                            keyboardHeightChange { onKeyboardHeightChange(it.height) }
+                            inputFocus { onInputFocusChange(true) }
+                            inputBlur {
+                                onInputFocusChange(false)
+                                onKeyboardHeightChange(0f)
+                            }
+                        }
+                    }
+                }
+            }
         }
         vif({ !terminal() }) {
             Text {
@@ -1192,12 +1243,12 @@ internal fun ViewContainer<*, *>.BusChatApprovalCard(
                         onAnswer(false, emptyMap())
                     }
                     BusChatApprovalButton(
-                        label = "回复…",
+                        label = "发送回复",
                         variant = BusChatApprovalButtonVariant.PRIMARY,
                         palette = palette,
-                        enabled = { canAnswer() },
+                        enabled = { canAnswer() && draft().isNotBlank() },
                         busy = busy,
-                        onClick = onCustomReply,
+                        onClick = onSend,
                     )
                 }
 
@@ -1239,6 +1290,17 @@ internal fun ViewContainer<*, *>.BusChatApprovalCard(
                         horizontalPadding = 10f,
                         onClick = onCustomReply,
                     )
+                    vif({ replying() }) {
+                        BusChatApprovalButton(
+                            label = "发送",
+                            variant = BusChatApprovalButtonVariant.PRIMARY,
+                            palette = palette,
+                            enabled = { canAnswer() && draft().isNotBlank() },
+                            busy = busy,
+                            horizontalPadding = 10f,
+                            onClick = onSend,
+                        )
+                    }
                 }
 
                 item.questions.isNotEmpty() -> View {
@@ -1261,10 +1323,14 @@ internal fun ViewContainer<*, *>.BusChatApprovalCard(
                         label = "发送回复",
                         variant = BusChatApprovalButtonVariant.PRIMARY,
                         palette = palette,
-                        enabled = { canAnswer() && busApprovalHasSelection(item, selection()) },
+                        enabled = {
+                            canAnswer() && if (replying()) draft().isNotBlank()
+                            else busApprovalHasSelection(item, selection())
+                        },
                         busy = busy,
                     ) {
-                        onAnswer(true, busApprovalAnswers(item, selection()))
+                        if (replying()) onSend()
+                        else onAnswer(true, busApprovalAnswers(item, selection()))
                     }
                     BusChatApprovalButton(
                         label = "自定义回复…",
