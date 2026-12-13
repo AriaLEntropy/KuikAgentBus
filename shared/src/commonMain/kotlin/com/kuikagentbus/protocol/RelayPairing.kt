@@ -149,3 +149,55 @@ suspend fun claimRelayPhone(
     )
     return parseClaimResponse(relayUrl, response.status, response.body, groupKey)
 }
+
+/** 推送设备登记：token、平台、环境，手机名用组密钥封在 sealedName 里 */
+fun buildDeviceRequest(
+    phoneName: String,
+    groupKey: ByteArray,
+    token: String,
+    platform: String,
+    environment: String,
+): String {
+    val sealedName = ProtocolSealer(groupKey).seal(JsonPrimitive(phoneName), "client")
+    return buildJsonObject {
+        put("token", token)
+        put("platform", platform)
+        put("environment", environment)
+        put("sealedName", sealedName)
+    }.toString()
+}
+
+sealed interface RelayDeviceResult {
+    data object Registered : RelayDeviceResult
+    data class Failed(val status: Int, val error: String) : RelayDeviceResult
+}
+
+suspend fun registerRelayDevice(
+    credentials: RelayCredentials,
+    pushToken: String,
+    platform: String,
+    environment: String,
+    phoneName: String,
+    http: RelayHttpClient,
+): RelayDeviceResult {
+    val body = buildDeviceRequest(phoneName, credentials.groupKey, pushToken, platform, environment)
+    val response = http.post(
+        "${credentials.relayUrl.trimEnd('/')}/client/devices",
+        mapOf(
+            "x-protocol-version" to "3.1",
+            "x-pair-id" to credentials.pairId,
+            "authorization" to "Bearer ${credentials.clientToken}",
+            "content-type" to "application/json",
+        ),
+        body,
+    )
+    return parseDeviceResponse(response.status, response.body)
+}
+
+fun parseDeviceResponse(status: Int, body: String): RelayDeviceResult {
+    if (status == 204) return RelayDeviceResult.Registered
+    val error = runCatching {
+        Json.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.content
+    }.getOrNull() ?: "device_failed"
+    return RelayDeviceResult.Failed(status, error)
+}

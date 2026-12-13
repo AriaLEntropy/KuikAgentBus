@@ -3,6 +3,8 @@ package com.kuikagentbus.relay
 import android.os.Build
 import android.util.Log
 import com.kuikagentbus.protocol.RelayClaimResult
+import com.kuikagentbus.protocol.RelayDeviceResult
+import com.kuikagentbus.protocol.registerRelayDevice
 import com.kuikagentbus.protocol.claimRelayPair
 import com.kuikagentbus.protocol.busBase64Url
 import java.util.concurrent.ConcurrentHashMap
@@ -88,6 +90,22 @@ internal object RelayUpgrade {
                     agentId = credentials.agentId,
                 )
                 Log.i(TAG, "protocol pair claimed")
+                val pushToken = PushTokenProvider.token
+                if (!pushToken.isNullOrBlank()) {
+                    runBlocking {
+                        val result = registerRelayDevice(
+                            credentials = credentials,
+                            pushToken = pushToken,
+                            platform = "android",
+                            environment = "production",
+                            phoneName = phoneName,
+                            http = OkHttpRelayHttpClient,
+                        )
+                        if (result !is RelayDeviceResult.Registered) {
+                            Log.w(TAG, "push device registration failed: $result")
+                        }
+                    }
+                }
                 return true
             }
 
