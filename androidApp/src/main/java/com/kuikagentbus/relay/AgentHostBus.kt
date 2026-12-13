@@ -763,9 +763,10 @@ internal object AgentHostBus {
         if (!busArtifactIdUsable(artifactId)) return ArtifactFetch.Failed("artifact_id")
         val port = commandPort
         val token = commandToken
-        if (port <= 0 || token.isEmpty()) return ArtifactFetch.Offline
-
         val dir = File(cacheRoot, ARTIFACT_CACHE_DIR_NAME).apply { mkdirs() }
+        if (port <= 0 || token.isEmpty()) {
+            return fetchRelayArtifact(dir, artifactId, contentType)
+        }
         val target = File(dir, busArtifactFileName(artifactId, contentType))
         if (target.isFile && target.length() > 0) {
             // 命中缓存也要把「最后用到」往前推，否则正在看的图会被自己挤掉
@@ -805,6 +806,103 @@ internal object AgentHostBus {
         }.getOrElse { ArtifactFetch.Failed("network") }
     }
 
+    private fun relayArtifactKey(): ByteArray? {
+        val protocol = protocolSecrets ?: return null
+        return runCatching { ProtocolSealing.decode(protocol.groupKeyBase64) }.getOrNull()
+    }
+
+    private fun fetchRelayArtifact(
+        dir: File,
+        artifactId: String,
+        contentType: String,
+    ): ArtifactFetch {
+        val protocol = protocolSecrets ?: return ArtifactFetch.Offline
+        val key = relayArtifactKey() ?: return ArtifactFetch.Offline
+        if (protocol.agentId.isBlank()) return ArtifactFetch.Offline
+        val target = File(dir, busArtifactFileName(artifactId, contentType))
+        if (target.isFile && target.length() > 0) {
+            target.setLastModified(System.currentTimeMillis())
+            return ArtifactFetch.Ready(target.absolutePath)
+        }
+        val client = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
+        val request = Request.Builder()
+            .url("${protocol.relay.trimEnd('/')}/client/artifacts/${protocol.agentId}/$artifactId")
+            .header("Authorization", "Bearer ${protocol.clientToken}")
+            .header("X-Pair-Id", protocol.pairId)
+            .header("X-Protocol-Version", "3.1")
+            .build()
+        return runCatching {
+            client.newCall(request).execute().use { response ->
+                when (response.code) {
+                    404 -> ArtifactFetch.NotFound
+                    200 -> {
+                        val sealed = response.body?.bytes()
+                        if (sealed == null || sealed.isEmpty()) {
+                            ArtifactFetch.Failed("empty_body")
+                        } else {
+                            val bytes = runCatching {
+                                ProtocolSealing.openRaw(
+                                    key,
+                                    ProtocolSealing.decode(sealed.toString(Charsets.UTF_8)),
+                                    "artifact:${protocol.agentId}:$artifactId",
+                                )
+                            }.getOrElse { return ArtifactFetch.Failed("artifact_decrypt") }
+                            val temp = File(dir, "${target.name}.tmp")
+                            temp.writeBytes(bytes)
+                            if (!temp.renameTo(target)) {
+                                temp.delete()
+                                ArtifactFetch.Failed("write")
+                            } else {
+                                evictArtifactCache(dir, keep = target.name)
+                                ArtifactFetch.Ready(target.absolutePath)
+                            }
+                        }
+                    }
+                    else -> ArtifactFetch.Failed("http_${response.code}")
+                }
+            }
+        }.getOrElse { ArtifactFetch.Failed("network") }
+    }
+
+    private fun uploadRelayArtifact(
+        artifactId: String,
+        contentType: String,
+        bytes: ByteArray,
+    ): ArtifactUpload {
+        val protocol = protocolSecrets ?: return ArtifactUpload.Offline
+        val key = relayArtifactKey() ?: return ArtifactUpload.Offline
+        if (protocol.agentId.isBlank()) return ArtifactUpload.Offline
+        val sealed = runCatching {
+            ProtocolSealing.encode(
+                ProtocolSealing.sealRaw(
+                    key,
+                    bytes,
+                    "artifact:${protocol.agentId}:$artifactId",
+                ),
+            )
+        }.getOrElse { return ArtifactUpload.Failed("artifact_seal") }
+        val media = "application/octet-stream".toMediaType()
+        val client = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
+        val request = Request.Builder()
+            .url("${protocol.relay.trimEnd('/')}/client/uploads/${protocol.agentId}/$artifactId")
+            .header("Authorization", "Bearer ${protocol.clientToken}")
+            .header("X-Pair-Id", protocol.pairId)
+            .header("X-Protocol-Version", "3.1")
+            .put(sealed.toRequestBody(media))
+            .build()
+        return runCatching {
+            client.newCall(request).execute().use { response ->
+                when (response.code) {
+                    201 -> ArtifactUpload.Uploaded(artifactId, bytes.size.toLong())
+                    413 -> ArtifactUpload.Rejected("too_large")
+                    415 -> ArtifactUpload.Rejected("unsupported_media_type")
+                    400 -> ArtifactUpload.Rejected("invalid_artifact_id")
+                    else -> ArtifactUpload.Failed("http_${response.code}")
+                }
+            }
+        }.getOrElse { ArtifactUpload.Failed("network") }
+    }
+
     /** 超量时按「最后一次用到」淘汰，刚写入的那条不参与 */
     private fun evictArtifactCache(dir: File, keep: String) {
         val entries = dir.listFiles().orEmpty()
@@ -836,7 +934,9 @@ internal object AgentHostBus {
         if (!busUploadSizeAllowed(bytes.size.toLong())) return ArtifactUpload.Rejected("too_large")
         val port = commandPort
         val token = commandToken
-        if (port <= 0 || token.isEmpty()) return ArtifactUpload.Offline
+        if (port <= 0 || token.isEmpty()) {
+            return uploadRelayArtifact(artifactId, contentType, bytes)
+        }
 
         val client = OkHttpClient.Builder().callTimeout(30, TimeUnit.SECONDS).build()
         val requestBuilder = Request.Builder()
