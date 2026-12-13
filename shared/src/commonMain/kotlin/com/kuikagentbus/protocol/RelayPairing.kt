@@ -1,8 +1,12 @@
 package com.kuikagentbus.protocol
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -200,4 +204,33 @@ fun parseDeviceResponse(status: Int, body: String): RelayDeviceResult {
         Json.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.content
     }.getOrNull() ?: "device_failed"
     return RelayDeviceResult.Failed(status, error)
+}
+
+/** FR-3.6：GET /pair/clients（协议 3.9）里的一条手机记录 */
+data class RelayClientEntry(val id: String, val name: String, val current: Boolean)
+
+/**
+ * 解开协议版手机列表里的 sealedName：名字用组密钥按 AAD `client` 封，
+ * 解不开或没带名字时退回「手机」，不影响整份列表。
+ * 非 200 或响应结构不对返回 null，调用方保留原始 JSON 做兜底。
+ */
+fun decodeProtocolClientList(
+    groupKey: ByteArray,
+    status: Int,
+    body: String,
+): List<RelayClientEntry>? {
+    if (status != 200) return null
+    val root = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
+    val clients = root["clients"] as? JsonArray ?: return null
+    val sealer = ProtocolSealer(groupKey)
+    return clients.mapNotNull { item ->
+        val client = item as? JsonObject ?: return@mapNotNull null
+        val id = client["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val sealed = client["sealedName"]?.jsonPrimitive?.contentOrNull
+        val name = sealed
+            ?.let { runCatching { sealer.open(it, "client").jsonPrimitive.content }.getOrNull() }
+            ?.takeIf { it.isNotBlank() }
+            ?: "手机"
+        RelayClientEntry(id, name, client["current"]?.jsonPrimitive?.booleanOrNull == true)
+    }
 }

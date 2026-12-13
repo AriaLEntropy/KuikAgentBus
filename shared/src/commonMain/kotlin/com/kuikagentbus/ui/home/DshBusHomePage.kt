@@ -521,6 +521,8 @@ internal class DshBusHomePage : BasePager() {
                     .ifBlank { "手机" },
                 platform = (phone["platform"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
                 online = (phone["online"] as? JsonPrimitive)?.booleanOrNull == true,
+                // 协议版列表不带在线态；只有旧隧道版会带这个字段
+                onlineKnown = phone.containsKey("online"),
                 mine = (phone["current"] as? JsonPrimitive)?.booleanOrNull == true ||
                     (mine.isNotBlank() && id == mine),
             )

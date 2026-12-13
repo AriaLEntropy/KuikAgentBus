@@ -1,10 +1,12 @@
 package com.kuikagentbus.protocol
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class RelayPairingTest {
@@ -60,5 +62,41 @@ class RelayPairingTest {
         assertTrue(failed is RelayClaimResult.Failed)
         assertEquals(404, (failed as RelayClaimResult.Failed).status)
         assertEquals("not_found", failed.error)
+    }
+
+    @Test
+    fun protocolClientListDecodesSealedNamesAndMarksTheCurrentPhone() {
+        if (!ProtocolCrypto.available) return
+        val groupKey = ProtocolCrypto.randomBytes(ProtocolSealing.PAIR_KEY_BYTES)
+        val sealedName = ProtocolSealer(groupKey).seal(JsonPrimitive("小红的手机"), "client")
+        val body = """
+            {"clients":[
+              {"id":"client_1","current":true,"addedAt":"2026-12-13T00:00:00.000Z"},
+              {"id":"client_2","sealedName":"$sealedName","current":false,"addedAt":"2026-12-13T00:00:00.000Z"}
+            ]}
+        """.trimIndent()
+        val clients = decodeProtocolClientList(groupKey, 200, body)
+        assertEquals(2, clients?.size)
+        assertEquals("client_1", clients!![0].id)
+        assertEquals("手机", clients[0].name)
+        assertTrue(clients[0].current)
+        assertEquals("client_2", clients[1].id)
+        assertEquals("小红的手机", clients[1].name)
+        assertFalse(clients[1].current)
+    }
+
+    @Test
+    fun protocolClientListKeepsUnknownNamesAndRejectsErrorResponses() {
+        if (!ProtocolCrypto.available) return
+        val groupKey = ProtocolCrypto.randomBytes(ProtocolSealing.PAIR_KEY_BYTES)
+        val clients = decodeProtocolClientList(
+            groupKey,
+            200,
+            """{"clients":[{"id":"client_1","sealedName":"not-an-envelope"}]}""",
+        )
+        assertEquals("手机", clients?.first()?.name)
+
+        assertEquals(null, decodeProtocolClientList(groupKey, 401, """{"error":"unauthorized"}"""))
+        assertEquals(null, decodeProtocolClientList(groupKey, 200, "not json"))
     }
 }

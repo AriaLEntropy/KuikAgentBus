@@ -8,6 +8,9 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import com.kuikagentbus.data.connection.DshRelayPhase
+import com.kuikagentbus.protocol.ProtocolSealing
+import com.kuikagentbus.protocol.RelayClientEntry
+import com.kuikagentbus.protocol.decodeProtocolClientList
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -289,6 +292,20 @@ internal object DshRelayManager {
 
     /** FR-3.6：本组手机列表；sealedName 在这里解开成 name */
     fun pairClients(): Pair<Int, String> {
+        val stored = secrets ?: return 0 to ""
+        stored.protocol()?.let { protocol ->
+            val (status, json) = protocolCall("GET", protocol, "/pair/clients")
+            // 401 说明协议凭据已失效：退回旧隧道凭据再试一次
+            if (status != 401) {
+                if (status != 200 || json.isBlank()) return status to json
+                val groupKey = runCatching {
+                    ProtocolSealing.decode(protocol.groupKeyBase64)
+                }.getOrNull()
+                val clients = groupKey?.let { decodeProtocolClientList(it, status, json) }
+                    ?: return status to json
+                return status to protocolClientsJson(clients)
+            }
+        }
         val (status, json) = relayCall("GET", "/pair/clients")
         if (status != 200 || json.isBlank()) return status to json
         return runCatching {
@@ -310,6 +327,20 @@ internal object DshRelayManager {
         }.getOrDefault(status to json)
     }
 
+    /** 把协议版手机列表拼成设置页用的 JSON（只带 id / 名字 / 是否本机） */
+    private fun protocolClientsJson(clients: List<RelayClientEntry>): String {
+        val list = org.json.JSONArray()
+        clients.forEach { client ->
+            list.put(
+                JSONObject()
+                    .put("id", client.id)
+                    .put("name", client.name)
+                    .put("current", client.current)
+            )
+        }
+        return JSONObject().put("clients", list).toString()
+    }
+
     /** 把本机名字以密文同步到 Relay；旧配对第一次连上时补一次 */
     fun pairSetName(name: String): Boolean {
         val stored = secrets ?: return false
@@ -320,15 +351,56 @@ internal object DshRelayManager {
     }
 
     /** FR-3.6：移除另一台手机 */
-    fun pairRemoveClient(clientId: String): Int =
-        relayCall("DELETE", "/pair/clients/$clientId").first
+    fun pairRemoveClient(clientId: String): Int {
+        if (clientId.isBlank()) return 0
+        secrets?.protocol()?.let { protocol ->
+            val status = protocolCall("DELETE", protocol, "/pair/clients/$clientId").first
+            if (status != 401) return status
+        }
+        return relayCall("DELETE", "/pair/clients/$clientId").first
+    }
 
     /** FR-3.6：解散整组 */
-    fun pairRevoke(): Int = relayCall("POST", "/pair/revoke").first
+    fun pairRevoke(): Int {
+        secrets?.protocol()?.let { protocol ->
+            val status = protocolCall("POST", protocol, "/pair/revoke").first
+            if (status != 401) return status
+        }
+        return relayCall("POST", "/pair/revoke").first
+    }
 
     /** FR-3.6：移除电脑 */
-    fun pairRemoveAgent(agentId: String): Int =
-        relayCall("DELETE", "/pair/agents/$agentId").first
+    fun pairRemoveAgent(agentId: String): Int {
+        if (agentId.isBlank()) return 0
+        secrets?.protocol()?.let { protocol ->
+            val status = protocolCall("DELETE", protocol, "/pair/agents/$agentId").first
+            if (status != 401) return status
+        }
+        return relayCall("DELETE", "/pair/agents/$agentId").first
+    }
+
+    /** 协议 3.9 管理请求：pairId + clientToken；401 时调用方回退旧隧道凭据 */
+    private fun protocolCall(
+        method: String,
+        protocol: ProtocolSecrets,
+        path: String,
+    ): Pair<Int, String> = runCatching {
+        val origin = protocol.relay.trimEnd('/')
+        val builder = Request.Builder()
+            .url("$origin$path")
+            .header("Authorization", "Bearer ${protocol.clientToken}")
+            .header("x-pair-id", protocol.pairId)
+            .header("x-protocol-version", "3.1")
+            .header("User-Agent", androidUserAgent())
+        when (method) {
+            "GET" -> builder.get()
+            "DELETE" -> builder.delete()
+            else -> builder.post("{}".toRequestBody(jsonMedia))
+        }
+        http.newCall(builder.build()).execute().use { response ->
+            response.code to response.body?.string().orEmpty()
+        }
+    }.getOrDefault(0 to "")
 
     private fun relayCall(method: String, path: String, body: String? = null): Pair<Int, String> {
         val stored = secrets ?: return 0 to ""

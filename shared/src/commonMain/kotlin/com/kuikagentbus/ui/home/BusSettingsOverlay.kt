@@ -37,6 +37,8 @@ internal data class BusSettingsPhone(
     val platform: String,
     val online: Boolean,
     val mine: Boolean,
+    // 协议版列表只给名字与本机标记，没有在线态；缺省时不要显示「离线」
+    val onlineKnown: Boolean = true,
 )
 
 /**
@@ -459,7 +461,11 @@ private fun ViewContainer<*, *>.BusPhoneItem(
                         size(busHomePx(6f), busHomePx(6f))
                         borderRadius(busHomePx(3f))
                         backgroundColor(
-                            if (phone.online) colors().stateSuccessPrimary else colors().labelTertiary,
+                            when {
+                                !phone.onlineKnown -> colors().labelTertiary
+                                phone.online -> colors().stateSuccessPrimary
+                                else -> colors().labelTertiary
+                            },
                         )
                     }
                 }
@@ -495,7 +501,13 @@ private fun ViewContainer<*, *>.BusPhoneItem(
             }
             Text {
                 attr {
-                    text(platformLabel(phone.platform) + " · " + if (phone.online) "在线" else "离线")
+                    text(
+                        if (phone.onlineKnown) {
+                            platformLabel(phone.platform) + " · " + if (phone.online) "在线" else "离线"
+                        } else {
+                            "手机"
+                        },
+                    )
                     fontSize(busHomePx(11f))
                     color(colors().labelTertiary)
                     marginTop(busHomePx(3f))
