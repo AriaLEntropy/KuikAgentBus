@@ -466,6 +466,14 @@ internal object DshRelayManager {
             connecting.set(false)
             if (!stopped && myGeneration == generation.get()) {
                 publish(DshRelayNativeState("ERROR", error.message ?: "连接失败", hostId = hostId, hostName = hostName, relayOrigin = relayOrigin, paired = true, generation = myGeneration, upgrade = state.upgrade))
+                secrets?.let { stored ->
+                    AgentHostBus.startRelayOnly(
+                        hostId = hostId,
+                        notes = stored,
+                        context = appContext,
+                        stillCurrent = { !stopped && !removed },
+                    )
+                }
                 scheduleReconnect()
             }
         }

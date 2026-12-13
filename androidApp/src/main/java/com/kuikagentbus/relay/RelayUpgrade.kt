@@ -85,6 +85,7 @@ internal object RelayUpgrade {
                     pairId = credentials.pairId,
                     clientToken = credentials.clientToken,
                     groupKeyBase64 = busBase64Url(credentials.groupKey),
+                    agentId = credentials.agentId,
                 )
                 Log.i(TAG, "protocol pair claimed")
                 return true

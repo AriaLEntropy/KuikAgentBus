@@ -16,6 +16,7 @@ internal data class ProtocolSecrets(
     val pairId: String,
     val clientToken: String,
     val groupKeyBase64: String,
+    val agentId: String = "",
 )
 
 internal data class BusNote(
@@ -83,11 +84,12 @@ internal class DshRelaySecrets(context: Context) {
     fun hasPairing(): Boolean = masterKey()?.isNotBlank() == true && clientToken()?.isNotBlank() == true
 
     @Synchronized
-    fun saveProtocol(relay: String, pairId: String, clientToken: String, groupKeyBase64: String) {
+    fun saveProtocol(relay: String, pairId: String, clientToken: String, groupKeyBase64: String, agentId: String = "") {
         write("protocol-relay.bin", relay.toByteArray())
         write("protocol-pair.bin", pairId.toByteArray())
         write("protocol-token.bin", clientToken.toByteArray())
         write("protocol-key.bin", groupKeyBase64.toByteArray())
+        write("protocol-agent.bin", agentId.toByteArray())
         val current = hostId().orEmpty()
         if (current.isNotBlank()) {
             val dir = hostDir(current)
@@ -95,6 +97,7 @@ internal class DshRelaySecrets(context: Context) {
             write("protocol-pair.bin", pairId.toByteArray(), dir)
             write("protocol-token.bin", clientToken.toByteArray(), dir)
             write("protocol-key.bin", groupKeyBase64.toByteArray(), dir)
+            write("protocol-agent.bin", agentId.toByteArray(), dir)
         }
     }
 
@@ -104,14 +107,17 @@ internal class DshRelaySecrets(context: Context) {
         val pairId = read("protocol-pair.bin")?.toString(Charsets.UTF_8).orEmpty()
         val token = read("protocol-token.bin")?.toString(Charsets.UTF_8).orEmpty()
         val key = read("protocol-key.bin")?.toString(Charsets.UTF_8).orEmpty()
+        val agentId = read("protocol-agent.bin")?.toString(Charsets.UTF_8).orEmpty()
         if (relay.isBlank() || pairId.isBlank() || token.isBlank() || key.isBlank()) return null
-        return ProtocolSecrets(relay, pairId, token, key)
+        return ProtocolSecrets(relay, pairId, token, key, agentId)
     }
 
     @Synchronized
     fun clearProtocol() {
-        listOf("protocol-relay.bin", "protocol-pair.bin", "protocol-token.bin", "protocol-key.bin")
-            .forEach { name ->
+        listOf(
+            "protocol-relay.bin", "protocol-pair.bin", "protocol-token.bin", "protocol-key.bin",
+            "protocol-agent.bin",
+        ).forEach { name ->
                 File(root, name).delete()
                 val current = hostId().orEmpty()
                 if (current.isNotBlank()) File(hostDir(current), name).delete()
@@ -119,8 +125,10 @@ internal class DshRelaySecrets(context: Context) {
     }
 
     private fun copyProtocolFile(from: File, to: File) {
-        listOf("protocol-relay.bin", "protocol-pair.bin", "protocol-token.bin", "protocol-key.bin")
-            .forEach { name ->
+        listOf(
+            "protocol-relay.bin", "protocol-pair.bin", "protocol-token.bin", "protocol-key.bin",
+            "protocol-agent.bin",
+        ).forEach { name ->
                 val source = File(from, name)
                 val target = File(to, name)
                 if (source.exists()) {
@@ -168,6 +176,7 @@ internal class DshRelaySecrets(context: Context) {
         listOf(
             "master.bin", "client.bin", "client-id.bin", "host.bin", "name.bin", "origin.bin", "bus.bin",
             "protocol-relay.bin", "protocol-pair.bin", "protocol-token.bin", "protocol-key.bin",
+            "protocol-agent.bin",
         ).forEach { File(root, it).delete() }
         hostsRoot.deleteRecursively()
         hostsRoot.mkdirs()
@@ -181,6 +190,7 @@ internal class DshRelaySecrets(context: Context) {
             listOf(
                 "master.bin", "client.bin", "client-id.bin", "host.bin", "name.bin", "origin.bin", "bus.bin",
                 "protocol-relay.bin", "protocol-pair.bin", "protocol-token.bin", "protocol-key.bin",
+                "protocol-agent.bin",
             ).forEach { File(root, it).delete() }
         }
         dir.deleteRecursively()

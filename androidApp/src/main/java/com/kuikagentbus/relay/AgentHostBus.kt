@@ -65,6 +65,8 @@ internal object AgentHostBus {
 
     @Volatile
     private var commandPort: Int = 0
+    @Volatile private var protocolSecrets: ProtocolSecrets? = null
+    private val relayOnlyRunning = AtomicBoolean(false)
 
     @Volatile
     private var commandToken: String = ""
@@ -289,22 +291,49 @@ internal object AgentHostBus {
     fun command(json: String): BusCommandAck? {
         val port = commandPort
         val token = commandToken
-        if (port <= 0 || token.isEmpty()) return null
-        val request = Request.Builder()
-            .url("http://127.0.0.1:$port/bus/commands")
-            .header("Authorization", "Bearer $token")
-            .post(json.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-        return runCatching {
-            OkHttpClient.Builder()
-                .callTimeout(10, TimeUnit.SECONDS)
+        val tunnel = if (port <= 0 || token.isEmpty()) {
+            null
+        } else {
+            val request = Request.Builder()
+                .url("http://127.0.0.1:$port/bus/commands")
+                .header("Authorization", "Bearer $token")
+                .post(json.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
-                .newCall(request)
-                .execute()
-                .use { response ->
-                    BusCommandAck(response.code, response.body?.string().orEmpty())
-                }
-        }.getOrNull()
+            runCatching {
+                OkHttpClient.Builder()
+                    .callTimeout(10, TimeUnit.SECONDS)
+                    .build()
+                    .newCall(request)
+                    .execute()
+                    .use { response ->
+                        BusCommandAck(response.code, response.body?.string().orEmpty())
+                    }
+            }.getOrNull()
+        }
+        if (tunnel != null && tunnel.status < 500) return tunnel
+        return relayCommand(json)
+    }
+
+    /** 隧道不可用时让 Relay 排队；同一命令 id 由电脑端去重 */
+    private fun relayCommand(json: String): BusCommandAck? {
+        val protocol = protocolSecrets ?: return null
+        val groupKey = runCatching { ProtocolSealing.decode(protocol.groupKeyBase64) }.getOrNull()
+            ?: return null
+        val transport = RelayBusTransport(
+            RelayCredentials(
+                relayUrl = protocol.relay,
+                pairId = protocol.pairId,
+                clientToken = protocol.clientToken,
+                groupKey = groupKey,
+                agentId = protocol.agentId,
+            ),
+        )
+        val result = runBlocking { transport.request("POST", "/bus/commands", json) }
+        return when (result) {
+            is com.kuikagentbus.protocol.BusHttpResult.Http ->
+                BusCommandAck(result.status, result.body)
+            else -> null
+        }
     }
 
     fun start(
@@ -367,6 +396,7 @@ internal object AgentHostBus {
         val retired = AtomicBoolean(false)
         val current = { stillCurrent() && !retired.get() }
         val protocol = runCatching { notes.protocol() }.getOrNull()
+        protocolSecrets = protocol
         if (protocol != null) {
             val synced = syncRelay(homeStore, protocol, retired, myHomeGeneration, current)
             if (!stillCurrent()) return
@@ -389,6 +419,44 @@ internal object AgentHostBus {
                 }
                 Thread.sleep(1_000)
                 sync.onPollTick(1_000)
+            }
+        }
+    }
+
+    /** 隧道完全不可用（电脑离线）时，只用 Relay 展示缓存与排队命令 */
+    fun startRelayOnly(
+        hostId: String,
+        notes: DshRelaySecrets,
+        context: Context?,
+        stillCurrent: () -> Boolean,
+    ) {
+        if (!stillCurrent()) return
+        if (!relayOnlyRunning.compareAndSet(false, true)) return
+        val protocol = runCatching { notes.protocol() }.getOrNull()
+        if (protocol == null) {
+            relayOnlyRunning.set(false)
+            return
+        }
+        protocolSecrets = protocol
+        commandPort = 0
+        commandToken = ""
+        appContext = context
+        latestHomeJson = null
+        latestHostKind = "agent-host"
+        if (context != null) attachTaskMessageCache(context, hostId)
+        val homeStore = BusStore()
+        if (protocol.agentId.isNotBlank()) {
+            homeStore.bindDescribe(DescribeDecision.AgentHost(protocol.agentId, "3.9", false))
+        }
+        val retired = AtomicBoolean(false)
+        val generation = homeGeneration.incrementAndGet()
+        val current = { stillCurrent() && !retired.get() }
+        thread(name = "agent-host-relay-only", isDaemon = true) {
+            try {
+                val synced = syncRelay(homeStore, protocol, retired, generation, current)
+                if (!synced) Log.w(TAG, "relay-only sync failed")
+            } finally {
+                relayOnlyRunning.set(false)
             }
         }
     }
@@ -558,7 +626,11 @@ internal object AgentHostBus {
 
     private fun applySnapshotBody(store: BusStore, body: String, retired: AtomicBoolean, homeGeneration: Long) {
         runCatching {
-            if (store.applySnapshot(busParse(body)) == null) return@runCatching
+            val receipt = store.applySnapshot(busParse(body))
+            if (receipt == null) {
+                Log.w(TAG, "snapshot rejected")
+                return@runCatching
+            }
             synchronized(retired) {
                 if (retired.get() || this.homeGeneration.get() != homeGeneration) return@runCatching
                 acceptRecentTaskMessages(store)

@@ -23,6 +23,7 @@ data class RelayCredentials(
     val pairId: String,
     val clientToken: String,
     val groupKey: ByteArray,
+    val agentId: String = "",
 )
 
 sealed interface RelayClaimResult {
@@ -95,12 +96,15 @@ fun parseClaimResponse(
     if (pairId.isNullOrEmpty() || clientToken.isNullOrEmpty()) {
         return RelayClaimResult.Failed(status, "claim_response_invalid")
     }
+    val agentId = (claimed["agents"] as? kotlinx.serialization.json.JsonArray)
+        ?.firstOrNull()?.jsonObject?.get("agentId")?.jsonPrimitive?.content.orEmpty()
     return RelayClaimResult.Claimed(
         RelayCredentials(
             relayUrl = relayUrl.trimEnd('/'),
             pairId = pairId,
             clientToken = clientToken,
             groupKey = groupKey,
+            agentId = agentId,
         ),
     )
 }
