@@ -92,6 +92,7 @@ kotlin {
                 implementation("net.shantu.kuiklysqlite:kuiklySqlite:1.0.0")
                 implementation(libs.ktor.client.okhttp)
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
+                implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
             }
         }
 
