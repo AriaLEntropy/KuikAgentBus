@@ -6,6 +6,8 @@ import android.util.Log
 import com.kuikagentbus.protocol.BusChannel
 import com.kuikagentbus.protocol.BusArtifactEntry
 import com.kuikagentbus.protocol.BusStore
+import com.kuikagentbus.protocol.ProtocolSealing
+import com.kuikagentbus.protocol.RelayCredentials
 import com.kuikagentbus.protocol.BusTaskMessageCacheEntry
 import com.kuikagentbus.protocol.busArtifactEviction
 import com.kuikagentbus.protocol.busArtifactFileName
@@ -25,6 +27,7 @@ import com.kuikagentbus.protocol.busSkillListKey
 import com.kuikagentbus.protocol.busVersionAtLeast
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -363,6 +366,12 @@ internal object AgentHostBus {
         // 重连由本次进程内的 sync.seq 负责，进程重启则重新拉全量。
         val retired = AtomicBoolean(false)
         val current = { stillCurrent() && !retired.get() }
+        val protocol = runCatching { notes.protocol() }.getOrNull()
+        if (protocol != null) {
+            val synced = syncRelay(homeStore, protocol, retired, myHomeGeneration, current)
+            if (!stillCurrent()) return
+            if (!synced) Log.w(TAG, "relay sync unavailable, falling back to tunnel")
+        }
         if (remembered != null) {
             thread(name = "agent-host-describe", isDaemon = true) {
                 refresh(describeClient, port, token, notes, note, sync, retired, current)
@@ -382,6 +391,56 @@ internal object AgentHostBus {
                 sync.onPollTick(1_000)
             }
         }
+    }
+
+    /** 有协议凭据时优先走 Relay；失败返回 false 交给隧道循环 */
+    private fun syncRelay(
+        homeStore: BusStore,
+        protocol: ProtocolSecrets,
+        retired: AtomicBoolean,
+        homeGeneration: Long,
+        stillCurrent: () -> Boolean,
+    ): Boolean {
+        val groupKey = runCatching { ProtocolSealing.decode(protocol.groupKeyBase64) }.getOrNull()
+            ?: return false
+        val transport = RelayBusTransport(
+            RelayCredentials(
+                relayUrl = protocol.relay,
+                pairId = protocol.pairId,
+                clientToken = protocol.clientToken,
+                groupKey = groupKey,
+            ),
+        )
+        val initial = runBlocking { transport.request("GET", "/bus/snapshot?since=-1") }
+        if (initial !is com.kuikagentbus.protocol.BusHttpResult.Http || initial.status != 200) return false
+        applySnapshotBody(homeStore, initial.body, retired, homeGeneration)
+        Log.i(TAG, "relay snapshot applied")
+        if (!stillCurrent()) return true
+
+        val failed = AtomicBoolean(false)
+        val opened = AtomicBoolean(false)
+        val socket = transport.openSocket(
+            "/bus/ws?since=-1",
+            onOpen = { opened.set(true) },
+            onFrame = { text ->
+                if (stillCurrent()) applySocketFrame(homeStore, text, retired, homeGeneration)
+            },
+            onFailure = { detail ->
+                Log.w(TAG, "relay socket: $detail")
+                failed.set(true)
+            },
+        )
+        val startedAt = System.currentTimeMillis()
+        while (stillCurrent() && !failed.get()) {
+            if (!opened.get() && System.currentTimeMillis() - startedAt > 10_000) {
+                failed.set(true)
+                break
+            }
+            Thread.sleep(200)
+        }
+        socket.close()
+        if (!failed.get()) Log.i(TAG, "relay sync ended")
+        return !stillCurrent() || !failed.get()
     }
 
     private fun refresh(
