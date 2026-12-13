@@ -1,6 +1,9 @@
 package com.kuikagentbus.relay
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import android.net.Uri
 import android.util.Log
 import com.kuikagentbus.protocol.BusChannel
@@ -398,7 +401,7 @@ internal object AgentHostBus {
         val protocol = runCatching { notes.protocol() }.getOrNull()
         protocolSecrets = protocol
         if (protocol != null) {
-            val synced = syncRelay(homeStore, protocol, retired, myHomeGeneration, current)
+            val synced = syncRelay(homeStore, protocol, notes, retired, myHomeGeneration, current)
             if (!stillCurrent()) return
             if (!synced) Log.w(TAG, "relay sync unavailable, falling back to tunnel")
         }
@@ -453,7 +456,7 @@ internal object AgentHostBus {
         val current = { stillCurrent() && !retired.get() }
         thread(name = "agent-host-relay-only", isDaemon = true) {
             try {
-                val synced = syncRelay(homeStore, protocol, retired, generation, current)
+                val synced = syncRelay(homeStore, protocol, notes, retired, generation, current)
                 if (!synced) Log.w(TAG, "relay-only sync failed")
             } finally {
                 relayOnlyRunning.set(false)
@@ -461,10 +464,21 @@ internal object AgentHostBus {
         }
     }
 
+    private fun dropProtocolCredentials(notes: DshRelaySecrets) {
+        protocolSecrets = null
+        runCatching { notes.clearProtocol() }
+        Log.w(TAG, "protocol credentials cleared, falling back to tunnel")
+        val context = appContext ?: return
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(context, "云端同步已断开，正在使用直连", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     /** 有协议凭据时优先走 Relay；失败返回 false 交给隧道循环 */
     private fun syncRelay(
         homeStore: BusStore,
         protocol: ProtocolSecrets,
+        notes: DshRelaySecrets,
         retired: AtomicBoolean,
         homeGeneration: Long,
         stillCurrent: () -> Boolean,
@@ -480,6 +494,19 @@ internal object AgentHostBus {
             ),
         )
         val initial = runBlocking { transport.request("GET", "/bus/snapshot?since=-1") }
+        if (initial is com.kuikagentbus.protocol.BusHttpResult.Http) {
+            when (initial.status) {
+                401 -> {
+                    dropProtocolCredentials(notes)
+                    return false
+                }
+
+                412 -> {
+                    DshRelayManager.setHostUpgrade("请升级 App")
+                    return false
+                }
+            }
+        }
         if (initial !is com.kuikagentbus.protocol.BusHttpResult.Http || initial.status != 200) return false
         applySnapshotBody(homeStore, initial.body, retired, homeGeneration)
         Log.i(TAG, "relay snapshot applied")
@@ -495,6 +522,13 @@ internal object AgentHostBus {
             },
             onFailure = { detail ->
                 Log.w(TAG, "relay socket: $detail")
+                when {
+                    detail.contains("4001") || detail.contains("401") ->
+                        dropProtocolCredentials(notes)
+
+                    detail.contains("4002") || detail.contains("412") ->
+                        DshRelayManager.setHostUpgrade("请升级 App")
+                }
                 failed.set(true)
             },
         )
