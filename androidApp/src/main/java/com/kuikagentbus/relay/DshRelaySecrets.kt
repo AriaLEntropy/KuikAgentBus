@@ -11,6 +11,13 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+internal data class ProtocolSecrets(
+    val relay: String,
+    val pairId: String,
+    val clientToken: String,
+    val groupKeyBase64: String,
+)
+
 internal data class BusNote(
     val kind: String,
     val agentId: String,
@@ -62,6 +69,7 @@ internal class DshRelaySecrets(context: Context) {
         val origin = read("origin.bin", hostDir)?.toString(Charsets.UTF_8).orEmpty()
         val clientId = read("client-id.bin", hostDir)?.toString(Charsets.UTF_8).orEmpty()
         writeSet(root, master, client, host, name, origin, clientId)
+        copyProtocolFile(hostDir, root)
         File(root, "bus.bin").delete()
         return true
     }
@@ -73,6 +81,55 @@ internal class DshRelaySecrets(context: Context) {
     fun hostName(): String? = read("name.bin")?.toString(Charsets.UTF_8)
     fun relayOrigin(): String? = read("origin.bin")?.toString(Charsets.UTF_8)
     fun hasPairing(): Boolean = masterKey()?.isNotBlank() == true && clientToken()?.isNotBlank() == true
+
+    @Synchronized
+    fun saveProtocol(relay: String, pairId: String, clientToken: String, groupKeyBase64: String) {
+        write("protocol-relay.bin", relay.toByteArray())
+        write("protocol-pair.bin", pairId.toByteArray())
+        write("protocol-token.bin", clientToken.toByteArray())
+        write("protocol-key.bin", groupKeyBase64.toByteArray())
+        val current = hostId().orEmpty()
+        if (current.isNotBlank()) {
+            val dir = hostDir(current)
+            write("protocol-relay.bin", relay.toByteArray(), dir)
+            write("protocol-pair.bin", pairId.toByteArray(), dir)
+            write("protocol-token.bin", clientToken.toByteArray(), dir)
+            write("protocol-key.bin", groupKeyBase64.toByteArray(), dir)
+        }
+    }
+
+    @Synchronized
+    fun protocol(): ProtocolSecrets? {
+        val relay = read("protocol-relay.bin")?.toString(Charsets.UTF_8).orEmpty()
+        val pairId = read("protocol-pair.bin")?.toString(Charsets.UTF_8).orEmpty()
+        val token = read("protocol-token.bin")?.toString(Charsets.UTF_8).orEmpty()
+        val key = read("protocol-key.bin")?.toString(Charsets.UTF_8).orEmpty()
+        if (relay.isBlank() || pairId.isBlank() || token.isBlank() || key.isBlank()) return null
+        return ProtocolSecrets(relay, pairId, token, key)
+    }
+
+    @Synchronized
+    fun clearProtocol() {
+        listOf("protocol-relay.bin", "protocol-pair.bin", "protocol-token.bin", "protocol-key.bin")
+            .forEach { name ->
+                File(root, name).delete()
+                val current = hostId().orEmpty()
+                if (current.isNotBlank()) File(hostDir(current), name).delete()
+            }
+    }
+
+    private fun copyProtocolFile(from: File, to: File) {
+        listOf("protocol-relay.bin", "protocol-pair.bin", "protocol-token.bin", "protocol-key.bin")
+            .forEach { name ->
+                val source = File(from, name)
+                val target = File(to, name)
+                if (source.exists()) {
+                    runCatching { source.copyTo(target, overwrite = true) }
+                } else {
+                    target.delete()
+                }
+            }
+    }
 
     fun savedHostIds(): List<String> =
         hostsRoot.listFiles().orEmpty().filter { it.isDirectory }.map { it.name }
@@ -108,7 +165,10 @@ internal class DshRelaySecrets(context: Context) {
     }
 
     fun clear() {
-        listOf("master.bin", "client.bin", "client-id.bin", "host.bin", "name.bin", "origin.bin", "bus.bin").forEach { File(root, it).delete() }
+        listOf(
+            "master.bin", "client.bin", "client-id.bin", "host.bin", "name.bin", "origin.bin", "bus.bin",
+            "protocol-relay.bin", "protocol-pair.bin", "protocol-token.bin", "protocol-key.bin",
+        ).forEach { File(root, it).delete() }
         hostsRoot.deleteRecursively()
         hostsRoot.mkdirs()
     }
@@ -118,8 +178,10 @@ internal class DshRelaySecrets(context: Context) {
     fun clear(hostId: String) {
         val dir = hostDir(hostId)
         if (hostId().orEmpty() == hostId) {
-            listOf("master.bin", "client.bin", "client-id.bin", "host.bin", "name.bin", "origin.bin", "bus.bin")
-                .forEach { File(root, it).delete() }
+            listOf(
+                "master.bin", "client.bin", "client-id.bin", "host.bin", "name.bin", "origin.bin", "bus.bin",
+                "protocol-relay.bin", "protocol-pair.bin", "protocol-token.bin", "protocol-key.bin",
+            ).forEach { File(root, it).delete() }
         }
         dir.deleteRecursively()
     }

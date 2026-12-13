@@ -347,6 +347,8 @@ internal object AgentHostBus {
             notes.saveBus(BusNote("agent-host", decision.agentId, decision.protocolVersion, decision.forwardsDsh, saved?.seq ?: -1))
             return
         }
+        RelayUpgrade.attempt(port, token, hostId, notes)
+
         val note = AtomicReference(
             BusNote("agent-host", decision.agentId, decision.protocolVersion, decision.forwardsDsh, remembered?.seq ?: -1),
         )
