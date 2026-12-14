@@ -38,6 +38,9 @@ abstract class BasePager : Pager() {
 
     override fun created() {
         super.created()
+        runCatching {
+            installPlatformRelayRuntime(this, acquireModule<DshRelayModule>(DshRelayModule.MODULE_NAME))
+        }
         DshThemeManager.systemDark = isNightMode()
         // JS 运行时（QuickJS）无系统时区数据，从原生侧同步查询一次并缓存，供日志时间格式化使用
         runCatching {

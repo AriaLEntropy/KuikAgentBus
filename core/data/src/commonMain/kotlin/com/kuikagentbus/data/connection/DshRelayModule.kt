@@ -1,5 +1,6 @@
 package com.kuikagentbus.data.connection
 
+import com.tencent.kuikly.core.module.CallbackFn
 import com.tencent.kuikly.core.module.Module
 import com.tencent.kuikly.core.nvi.serialization.json.JSONObject
 
@@ -70,7 +71,7 @@ class DshRelayModule : Module() {
     override fun moduleName(): String = MODULE_NAME
 
     fun scanAndPair(onResult: (DshRelayPairResult) -> Unit) {
-        toNative(true, "scanAndPair", null, { value ->
+        callNativeOrLocal(true, "scanAndPair", null, { value ->
             onResult(
                 DshRelayPairResult(
                     ok = value?.optBoolean("ok") == true,
@@ -85,31 +86,31 @@ class DshRelayModule : Module() {
     }
 
     fun connect(onState: (DshRelayState) -> Unit) {
-        toNative(true, "connect", null, { value -> onState(value.toRelayState()) }, false)
+        callNativeOrLocal(true, "connect", null, { value -> onState(value.toRelayState()) }, false)
     }
 
     fun retryNow() {
-        toNative(false, "retryNow", null, null, false)
+        callNativeOrLocal(false, "retryNow", null, null, false)
     }
 
     fun disconnect() {
-        toNative(false, "disconnect", null, null, false)
+        callNativeOrLocal(false, "disconnect", null, null, false)
     }
 
     fun forget(onDone: (Boolean) -> Unit) {
-        toNative(false, "forget", null, { value ->
+        callNativeOrLocal(false, "forget", null, { value ->
             onDone(value?.optBoolean("ok") == true)
         }, false)
     }
 
     fun status(): DshRelayState {
-        val raw = toNative(false, "status", null, null, true).toString()
+        val raw = callNativeOrLocal(false, "status", null, null, true).toString()
         return runCatching { JSONObject(raw).toRelayState() }.getOrDefault(DshRelayState())
     }
 
     /** 当前 agent-host 快照；没有连接或还没收到快照时返回 null。 */
     fun busHomeJson(): String? {
-        val raw = toNative(false, "busHome", null, null, true).toString()
+        val raw = callNativeOrLocal(false, "busHome", null, null, true).toString()
         return runCatching { JSONObject(raw).optString("json") }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
@@ -117,7 +118,7 @@ class DshRelayModule : Module() {
 
     /** FR-3.6：同一台电脑上的手机列表；返回原始 JSON，页面按字段渲染。 */
     fun busDevices(onResult: (String) -> Unit) {
-        toNative(true, "busDevices", null, { value ->
+        callNativeOrLocal(true, "busDevices", null, { value ->
             onResult(value?.optString("json").orEmpty())
         }, false)
     }
@@ -125,21 +126,21 @@ class DshRelayModule : Module() {
     /** FR-3.6：移除另一台手机；回 HTTP 状态码，0 表示隧道未就绪。 */
     fun busRemoveDevice(clientId: String, onResult: (Int) -> Unit) {
         val params = JSONObject().apply { put("clientId", clientId) }
-        toNative(true, "busRemoveDevice", params.toString(), { value ->
+        callNativeOrLocal(true, "busRemoveDevice", params.toString(), { value ->
             onResult(value?.optInt("status") ?: 0)
         }, false)
     }
 
     /** FR-3.6：解散整组；成功后所有手机和电脑都会回到未配对状态。 */
     fun busRevokeGroup(onResult: (Int) -> Unit) {
-        toNative(true, "busRevokeGroup", null, { value ->
+        callNativeOrLocal(true, "busRevokeGroup", null, { value ->
             onResult(value?.optInt("status") ?: 0)
         }, false)
     }
 
     /** FR-3.6：本组手机列表（Relay /pair/clients，手机名已解密） */
     fun pairClients(onResult: (status: Int, json: String) -> Unit) {
-        toNative(true, "pairClients", null, { value ->
+        callNativeOrLocal(true, "pairClients", null, { value ->
             onResult(value?.optInt("status") ?: 0, value?.optString("json").orEmpty())
         }, false)
     }
@@ -147,14 +148,14 @@ class DshRelayModule : Module() {
     /** FR-3.6：移除另一台手机 */
     fun pairRemoveClient(clientId: String, onResult: (Int) -> Unit) {
         val params = JSONObject().apply { put("clientId", clientId) }
-        toNative(true, "pairRemoveClient", params.toString(), { value ->
+        callNativeOrLocal(true, "pairRemoveClient", params.toString(), { value ->
             onResult(value?.optInt("status") ?: 0)
         }, false)
     }
 
     /** FR-3.6：解散整组 */
     fun pairRevokeGroup(onResult: (Int) -> Unit) {
-        toNative(true, "pairRevokeGroup", null, { value ->
+        callNativeOrLocal(true, "pairRevokeGroup", null, { value ->
             onResult(value?.optInt("status") ?: 0)
         }, false)
     }
@@ -162,14 +163,14 @@ class DshRelayModule : Module() {
     /** FR-3.6：移除电脑 */
     fun pairRemoveAgent(agentId: String, onResult: (Int) -> Unit) {
         val params = JSONObject().apply { put("agentId", agentId) }
-        toNative(true, "pairRemoveAgent", params.toString(), { value ->
+        callNativeOrLocal(true, "pairRemoveAgent", params.toString(), { value ->
             onResult(value?.optInt("status") ?: 0)
         }, false)
     }
 
     /** FR-10.1：取最近一条 notify 的 JSON；读完即清。 */
     fun busTakeNotify(): String? {
-        val raw = toNative(false, "busTakeNotify", null, null, true).toString()
+        val raw = callNativeOrLocal(false, "busTakeNotify", null, null, true).toString()
         return runCatching { JSONObject(raw).optString("json") }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
@@ -178,13 +179,13 @@ class DshRelayModule : Module() {
     /** FR-3.5：切到另一台已保存的电脑。 */
     fun switchToHost(hostId: String): Boolean {
         val params = JSONObject().apply { put("hostId", hostId) }
-        val raw = toNative(false, "switchTo", params.toString(), null, true).toString()
+        val raw = callNativeOrLocal(false, "switchTo", params.toString(), null, true).toString()
         return runCatching { JSONObject(raw).optBoolean("ok") }.getOrDefault(false)
     }
 
     /** "agent-host" / "dsh-plugin" / "unknown"；还没探测完时返回 null。 */
     fun busHostKind(): String? {
-        val raw = toNative(false, "busHostKind", null, null, true).toString()
+        val raw = callNativeOrLocal(false, "busHostKind", null, null, true).toString()
         return runCatching { JSONObject(raw).optString("kind") }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
@@ -193,7 +194,7 @@ class DshRelayModule : Module() {
     /** POST /bus/commands；202 表示电脑已接收，结果通过快照的 recentResults 返回。 */
     fun busCommand(json: String, onResult: (DshBusCommandAck) -> Unit) {
         val params = JSONObject().apply { put("json", json) }
-        toNative(true, "busCommand", params.toString(), { value ->
+        callNativeOrLocal(true, "busCommand", params.toString(), { value ->
             onResult(
                 DshBusCommandAck(
                     status = value?.optInt("status") ?: 0,
@@ -214,7 +215,7 @@ class DshRelayModule : Module() {
             put("artifactId", artifactId)
             put("contentType", contentType)
         }
-        toNative(true, "busFetchArtifact", params.toString(), { value ->
+        callNativeOrLocal(true, "busFetchArtifact", params.toString(), { value ->
             onResult(
                 DshBusArtifactResult(
                     state = value?.optString("state").orEmpty(),
@@ -242,7 +243,7 @@ class DshRelayModule : Module() {
             put("contentType", contentType)
             if (name.isNotBlank()) put("name", name)
         }
-        toNative(true, "busUploadArtifact", params.toString(), { value ->
+        callNativeOrLocal(true, "busUploadArtifact", params.toString(), { value ->
             onResult(
                 DshBusUploadResult(
                     state = value?.optString("state").orEmpty(),
@@ -265,7 +266,7 @@ class DshRelayModule : Module() {
             put("path", path)
             put("contentType", contentType)
         }
-        toNative(true, "busOpenFile", params.toString(), { value ->
+        callNativeOrLocal(true, "busOpenFile", params.toString(), { value ->
             onResult(value?.optString("state").orEmpty())
         }, false)
     }
@@ -276,7 +277,7 @@ class DshRelayModule : Module() {
             put("agentId", agentId)
             put("taskId", taskId)
         }
-        val raw = toNative(false, "busTaskMessages", params.toString(), null, true).toString()
+        val raw = callNativeOrLocal(false, "busTaskMessages", params.toString(), null, true).toString()
         return runCatching { JSONObject(raw).optString("json") }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
@@ -285,7 +286,7 @@ class DshRelayModule : Module() {
     /** 读取某个技能上下文最近一次 `skillList` 的 JSON；没有收到过返回 null */
     fun busSkillList(key: String): String? {
         val params = JSONObject().apply { put("key", key) }
-        val raw = toNative(false, "busSkillList", params.toString(), null, true).toString()
+        val raw = callNativeOrLocal(false, "busSkillList", params.toString(), null, true).toString()
         return runCatching { JSONObject(raw).optString("json") }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
@@ -294,14 +295,32 @@ class DshRelayModule : Module() {
     /** 读取某个技能最近一次 `skillContent` 的 JSON；没有收到过返回 null */
     fun busSkillContent(skillId: String): String? {
         val params = JSONObject().apply { put("skillId", skillId) }
-        val raw = toNative(false, "busSkillContent", params.toString(), null, true).toString()
+        val raw = callNativeOrLocal(false, "busSkillContent", params.toString(), null, true).toString()
         return runCatching { JSONObject(raw).optString("json") }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
     }
 
     fun subscribe(onState: (DshRelayState) -> Unit) {
-        toNative(true, "subscribe", null, { value -> onState(value.toRelayState()) }, false)
+        callNativeOrLocal(true, "subscribe", null, { value -> onState(value.toRelayState()) }, false)
+    }
+
+    /** 鸿蒙注册了本地实现就在进程内处理，否则照旧走 Kuikly 原生桥 */
+    private fun callNativeOrLocal(
+        keepCallbackAlive: Boolean,
+        methodName: String,
+        param: Any?,
+        callback: CallbackFn?,
+        syncCall: Boolean,
+    ): Any? {
+        val local = DshRelayLocal.handler
+        if (local != null) {
+            val result = local.handle(methodName, param as? String, callback, syncCall)
+            if (result is DshRelayLocalResult.Value) {
+                return result.value
+            }
+        }
+        return toNative(keepCallbackAlive, methodName, param, callback, syncCall)
     }
 
     companion object {
