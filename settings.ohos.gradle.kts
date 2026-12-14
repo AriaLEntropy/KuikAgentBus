@@ -53,3 +53,12 @@ project(":core:data").buildFileName = ohosBuild
 
 include(":shared")
 project(":shared").buildFileName = ohosBuild
+
+// 引导库在这里以源码模块接入：Maven 发布只有 Android/KMP，没有 ohos 变体
+include(":KuiklyGuideCore")
+project(":KuiklyGuideCore").projectDir = file("../KuiklyGuide/KuiklyGuideCore")
+project(":KuiklyGuideCore").buildFileName = ohosBuild
+
+include(":KuiklyGuide")
+project(":KuiklyGuide").projectDir = file("../KuiklyGuide/KuiklyGuide")
+project(":KuiklyGuide").buildFileName = ohosBuild
