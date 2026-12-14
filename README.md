@@ -6,11 +6,15 @@
 
 > 状态：早期开发版（Android）。
 
-| 任务列表 | 对话与审批 | 整页引导 |
+| 任务列表 | 集中审批 | 对话与审批 |
 |---|---|---|
-| <img src="images/home.png" width="230" /> | <img src="images/chat-approval.png" width="230" /> | <img src="images/guide.png" width="230" /> |
+| <img src="images/home.png" width="230" /> | <img src="images/approvals.png" width="230" /> | <img src="images/chat-approval.png" width="230" /> |
 
-截图来自应用内的演示模式：任务列表和对话是 Mock 数据，整页引导是应用自己的新手指引。
+| 新建任务 | 设备与安全 | 整页引导 |
+|---|---|---|
+| <img src="images/new-task.png" width="230" /> | <img src="images/settings.png" width="230" /> | <img src="images/guide.png" width="230" /> |
+
+截图来自应用内的演示模式：任务、对话、审批和设备列表是 Mock 数据，整页引导是应用自己的新手指引。
 
 ## 它怎么工作
 
