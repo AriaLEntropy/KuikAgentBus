@@ -462,7 +462,8 @@ private fun ViewContainer<*, *>.BusChatAssistantBody(
                 this.contentWidth = width
                 typography = BusChatTokens.typography
                 this.content = content
-                this.streaming = streaming()
+                // 快照是全量文本，不是增量流；走流式增量渲染会在重挂载时叠出重复段落
+                this.streaming = false
                 this.darkMode = palette.isDark
             }
         }

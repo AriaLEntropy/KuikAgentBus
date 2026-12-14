@@ -57,16 +57,21 @@ internal fun ViewContainer<*, *>.BusChatHeader(
     onAgentTap: () -> Unit,
 ) {
     val headerHeight = topInset + BusChatTokens.headerHeight
+    // 底部 28dp 渐隐到透明，让顶栏底色和下面的氛围层接上；按钮底边正好压在
+    // 顶栏下沿，过渡太短时会在整宽上切出一条硬边
+    val fadeStart = ((headerHeight - busChatPx(28f)) / headerHeight).coerceIn(0.5f, 0.95f)
     val headerStops = if (topInset > 0f) {
         arrayOf(
             ColorStop(palette.glassTop, 0f),
             ColorStop(palette.glassTop, topInset / headerHeight),
-            ColorStop(palette.glassBase, 1f),
+            ColorStop(palette.glassBase, fadeStart),
+            ColorStop(palette.glassBase.opacity(0f), 1f),
         )
     } else {
         arrayOf(
             ColorStop(palette.glassTop, 0f),
-            ColorStop(palette.glassBase, 1f),
+            ColorStop(palette.glassBase, fadeStart),
+            ColorStop(palette.glassBase.opacity(0f), 1f),
         )
     }
     View {
