@@ -78,6 +78,7 @@ class RelayProtocolRuntime(
     private var upgrading = false
     private var tunnelPort = 0
     private var tunnelToken = ""
+    private var tunnelHostId = ""
     private val taskMessages = mutableMapOf<String, Pair<String, String>>()
     private val notifyQueue = ArrayDeque<String>()
 
@@ -126,7 +127,10 @@ class RelayProtocolRuntime(
 
         "busSkillList" -> value(mapOf("json" to (store.skillList(jsonParams(params).optString("key"))?.toString() ?: "")))
         "busSkillContent" -> value(mapOf("json" to (store.skillContent(jsonParams(params).optString("skillId"))?.toString() ?: "")))
-        "switchTo" -> value(mapOf("ok" to false))
+        "switchTo" -> {
+            val target = jsonParams(params).optString("hostId")
+            value(mapOf("ok" to (credentials != null && target.isNotEmpty() && target == tunnelHostId)))
+        }
 
         "busCommand" -> {
             val json = jsonParams(params).optString("json")
@@ -217,7 +221,9 @@ class RelayProtocolRuntime(
         }
 
         "busOpenFile" -> {
-            callback?.invoke(obj("state" to "failed"))
+            nativeCall(false, "protocolOpenFile", params, { value ->
+                callback?.invoke(JSONObject().apply { put("state", value?.optString("state").orEmpty()) })
+            }, false)
             DshRelayLocalResult.Value(null)
         }
 
@@ -246,6 +252,8 @@ class RelayProtocolRuntime(
         val phase = state?.optString("phase").orEmpty()
         val port = state?.optInt("localPort") ?: 0
         val token = state?.optString("localToken").orEmpty()
+        val stateHostId = state?.optString("hostId").orEmpty()
+        if (stateHostId.isNotEmpty()) tunnelHostId = stateHostId
         if (phase == "READY" && port > 0 && token.isNotBlank()) {
             tunnelPort = port
             tunnelToken = token
@@ -358,6 +366,12 @@ class RelayProtocolRuntime(
                 if (event is JsonObject) {
                     val payload = event["notify"] as? JsonObject ?: return
                     notifyQueue.addLast(payload.toString())
+                    val request = JSONObject().apply {
+                        put("title", (payload["title"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull ?: "AgentBus")
+                        put("body", (payload["body"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull ?: "")
+                        put("id", 1001)
+                    }
+                    nativeCall(false, "protocolNotify", request.toString(), null, false)
                 }
             }
         }

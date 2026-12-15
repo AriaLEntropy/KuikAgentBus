@@ -3,7 +3,7 @@ import { mapOf, moduleParams } from '../native/DshJson';
 import { scanRelayQr } from '../native/DshQrScan';
 import { DshRelayNativeState, DshRelayRuntime } from '../native/DshRelayRuntime';
 import { DshOhosContext, dshError, dshLog } from '../native/DshOhosContext';
-import { protocolArtifactsCall, protocolCryptoCall, protocolHttpCall, protocolSecretsCall } from '../native/DshProtocolNative';
+import { protocolArtifactsCall, protocolCryptoCall, protocolHttpCall, protocolNotifyCall, protocolOpenFileCall, protocolSecretsCall } from '../native/DshProtocolNative';
 import { webSocket } from '@kit.NetworkKit';
 import { callbackHasError, webSocketText } from '../native/DshBytes';
 
@@ -51,6 +51,21 @@ export class KRDshRelayModule extends KuiklyRenderBaseModule {
       case 'protocolArtifacts': {
         const raw = typeof params === 'string' ? params : JSON.stringify(moduleParams(params as Object));
         return protocolArtifactsCall(raw);
+      }
+      case 'protocolNotify': {
+        const raw = typeof params === 'string' ? params : JSON.stringify(moduleParams(params as Object));
+        protocolNotifyCall(raw);
+        return null;
+      }
+      case 'protocolOpenFile': {
+        const raw = typeof params === 'string' ? params : JSON.stringify(moduleParams(params as Object));
+        const slot = DshOhosContext.bindOnce((value: Record<string, Object>) => {
+          callback?.(value);
+        });
+        protocolOpenFileCall(raw, (result: Record<string, Object>) => {
+          DshOhosContext.postToMain(slot, result);
+        });
+        return null;
       }
       case 'protocolHttp': {
         const raw = typeof params === 'string' ? params : JSON.stringify(moduleParams(params as Object));

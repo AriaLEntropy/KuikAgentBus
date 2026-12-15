@@ -1,5 +1,8 @@
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { http } from '@kit.NetworkKit';
+import { notificationManager } from '@kit.NotificationKit';
+import { common, wantConstant, Want } from '@kit.AbilityKit';
+import { fileUri } from '@kit.CoreFileKit';
 import fs from '@ohos.file.fs';
 import { DshOhosContext, pathExists } from './DshOhosContext';
 import { toArrayBuffer, utf8Decode, utf8Encode } from './DshBytes';
@@ -309,4 +312,56 @@ export function protocolArtifactsCall(requestJson: string): string {
     return JSON.stringify({ path: path });
   }
   return JSON.stringify({ path: '' });
+}
+
+
+export function protocolNotifyCall(requestJson: string): void {
+  const req = JSON.parse(requestJson) as Record<string, Object>;
+  const context = DshOhosContext.require();
+  const publish = (): void => {
+    const content: notificationManager.NotificationContent = {
+      notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+      normal: {
+        title: `${req['title'] ?? 'AgentBus'}`,
+        text: `${req['body'] ?? ''}`,
+        additionalText: '',
+      },
+    };
+    const request: notificationManager.NotificationRequest = {
+      id: Number(req['id'] ?? 1),
+      content: content,
+    };
+    notificationManager.publish(request).catch(() => {
+    });
+  };
+  notificationManager.requestEnableNotification(context).then(() => {
+    publish();
+  }).catch(() => {
+  });
+}
+
+export function protocolOpenFileCall(requestJson: string, done: (result: Record<string, Object>) => void): void {
+  const req = JSON.parse(requestJson) as Record<string, Object>;
+  const path = `${req['path'] ?? ''}`;
+  if (path.length === 0 || !pathExists(path)) {
+    done(mapOf(['state'], ['missing']));
+    return;
+  }
+  try {
+    const context = DshOhosContext.require() as common.UIAbilityContext;
+    const uri = fileUri.getUriFromPath(path);
+    const want: Want = {
+      action: 'ohos.want.action.viewData',
+      uri: uri,
+      type: `${req['contentType'] ?? '*/*'}`,
+      flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
+    };
+    context.startAbility(want).then(() => {
+      done(mapOf(['state'], ['opened']));
+    }).catch(() => {
+      done(mapOf(['state'], ['no_handler']));
+    });
+  } catch (error) {
+    done(mapOf(['state'], ['failed']));
+  }
 }
