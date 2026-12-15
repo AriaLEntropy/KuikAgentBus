@@ -3,12 +3,15 @@ import { mapOf, moduleParams } from '../native/DshJson';
 import { scanRelayQr } from '../native/DshQrScan';
 import { DshRelayNativeState, DshRelayRuntime } from '../native/DshRelayRuntime';
 import { DshOhosContext, dshError, dshLog } from '../native/DshOhosContext';
-import { protocolCryptoCall } from '../native/DshProtocolNative';
+import { protocolCryptoCall, protocolHttpCall, protocolSecretsCall } from '../native/DshProtocolNative';
+import { webSocket } from '@kit.NetworkKit';
+import { callbackHasError, webSocketText } from '../native/DshBytes';
 
 export class KRDshRelayModule extends KuiklyRenderBaseModule {
   static readonly MODULE_NAME = 'DshRelayModule';
   private stateListener: ((state: DshRelayNativeState) => void) | null = null;
   private stateSlot: string = '';
+  private readonly protocolSockets: Map<string, webSocket.WebSocket> = new Map();
 
   syncMode(): boolean {
     return true;
@@ -41,10 +44,84 @@ export class KRDshRelayModule extends KuiklyRenderBaseModule {
         const raw = typeof params === 'string' ? params : JSON.stringify(moduleParams(params as Object));
         return protocolCryptoCall(raw);
       }
+      case 'protocolSecrets': {
+        const raw = typeof params === 'string' ? params : JSON.stringify(moduleParams(params as Object));
+        return protocolSecretsCall(raw);
+      }
+      case 'protocolHttp': {
+        const raw = typeof params === 'string' ? params : JSON.stringify(moduleParams(params as Object));
+        const slot = DshOhosContext.bindOnce((value: Record<string, Object>) => {
+          callback?.(value);
+        });
+        protocolHttpCall(raw, (result: Record<string, Object>) => {
+          DshOhosContext.postToMain(slot, result);
+        });
+        return null;
+      }
+      case 'protocolSocketConnect': {
+        this.protocolSocketConnect(params, callback);
+        return null;
+      }
+      case 'protocolSocketDisconnect': {
+        const value = typeof params === 'string' ? JSON.parse(params) as Record<string, Object> : moduleParams(params as Object);
+        const id = `${value['connectionId'] ?? ''}`;
+        const ws = this.protocolSockets.get(id);
+        this.protocolSockets.delete(id);
+        try {
+          ws?.close({ code: 1000, reason: 'client closed' });
+        } catch (error) {
+        }
+        return null;
+      }
       default:
         void moduleParams(params as Object);
         return null;
     }
+  }
+
+  private protocolSocketConnect(params: KRAny, callback: KuiklyRenderCallback | null): void {
+    const value = typeof params === 'string' ? JSON.parse(params) as Record<string, Object> : moduleParams(params as Object);
+    const id = `${value['connectionId'] ?? ''}`;
+    const url = `${value['url'] ?? ''}`;
+    if (id.length === 0 || url.length === 0 || !callback) {
+      return;
+    }
+    const slot = DshOhosContext.bindSlot((event: Record<string, Object>) => {
+      callback(event);
+    });
+    const ws = webSocket.createWebSocket();
+    this.protocolSockets.set(id, ws);
+    ws.on('open', (err: Object) => {
+      if (!callbackHasError(err)) {
+        DshOhosContext.postToMain(slot, mapOf(['kind'], ['OPEN']));
+      }
+    });
+    ws.on('message', (err: Object, data: Object) => {
+      const text = webSocketText(err, data);
+      if (text.length > 0) {
+        DshOhosContext.postToMain(slot, mapOf(['kind', 'data'], ['FRAME', text]));
+      }
+    });
+    ws.on('close', () => {
+      this.protocolSockets.delete(id);
+    });
+    ws.on('error', (error: Object) => {
+      this.protocolSockets.delete(id);
+      DshOhosContext.postToMain(slot, mapOf(['kind'], ['ERROR']));
+    });
+    const headers: Record<string, string> = {};
+    const rawHeaders = value['headers'];
+    if (rawHeaders !== undefined && rawHeaders !== null) {
+      const map = rawHeaders as Record<string, Object>;
+      Object.keys(map).forEach((key) => {
+        headers[key] = `${map[key] ?? ''}`;
+      });
+    }
+    const options: webSocket.WebSocketRequestOptions = {};
+    options.header = headers;
+    ws.connect(url, options).catch(() => {
+      DshOhosContext.postToMain(slot, mapOf(['kind'], ['ERROR']));
+    });
   }
 
   private scanAndPair(callback: KuiklyRenderCallback | null): void {

@@ -1,4 +1,9 @@
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { http } from '@kit.NetworkKit';
+import fs from '@ohos.file.fs';
+import { DshOhosContext, pathExists } from './DshOhosContext';
+import { toArrayBuffer, utf8Decode, utf8Encode } from './DshBytes';
+import { mapOf } from './DshJson';
 
 const HEX: string[] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'];
 const TAG_BYTES = 16;
@@ -122,4 +127,83 @@ export function protocolCryptoCall(requestJson: string): string {
     return JSON.stringify({ value: bytesToHex(bigIntToBytes(bytesToBigInt(shared))) });
   }
   throw new Error(`unknown crypto op ${op}`);
+}
+
+
+export function protocolHttpCall(requestJson: string, done: (result: Record<string, Object>) => void): void {
+  const req = JSON.parse(requestJson) as Record<string, Object>;
+  const methodName = `${req['method'] ?? 'GET'}`.toUpperCase();
+  let method = http.RequestMethod.GET;
+  if (methodName === 'POST') {
+    method = http.RequestMethod.POST;
+  } else if (methodName === 'DELETE') {
+    method = http.RequestMethod.DELETE;
+  } else if (methodName === 'PUT') {
+    method = http.RequestMethod.PUT;
+  }
+  const header: Record<string, string> = {};
+  const rawHeaders = req['headers'];
+  if (rawHeaders !== undefined && rawHeaders !== null) {
+    const map = rawHeaders as Record<string, Object>;
+    Object.keys(map).forEach((key) => {
+      header[key] = `${map[key] ?? ''}`;
+    });
+  }
+  const options: http.HttpRequestOptions = { method: method, header: header, connectTimeout: 10000, readTimeout: 15000 };
+  if (typeof req['body'] === 'string') {
+    options.extraData = req['body'] as string;
+  }
+  const client = http.createHttp();
+  client.request(`${req['url'] ?? ''}`, options, (err: Object, resp: http.HttpResponse) => {
+    try {
+      if (err) {
+        done(mapOf(['status', 'body'], [0, '']));
+        return;
+      }
+      const body = typeof resp.result === 'string' ? resp.result as string : JSON.stringify(resp.result);
+      done(mapOf(['status', 'body'], [Number(resp.responseCode), body]));
+    } finally {
+      client.destroy();
+    }
+  });
+}
+
+function secretsPath(): string {
+  return `${DshOhosContext.filesDir()}/protocol-secrets.json`;
+}
+
+export function protocolSecretsCall(requestJson: string): string {
+  const req = JSON.parse(requestJson) as Record<string, Object>;
+  const op = `${req['op'] ?? ''}`;
+  const path = secretsPath();
+  if (op === 'save') {
+    const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(file.fd, toArrayBuffer(utf8Encode(JSON.stringify(req))));
+    } finally {
+      fs.closeSync(file);
+    }
+    return JSON.stringify({ ok: true });
+  }
+  if (op === 'clear') {
+    try {
+      if (pathExists(path)) {
+        fs.unlinkSync(path);
+      }
+    } catch (error) {
+    }
+    return JSON.stringify({ ok: true });
+  }
+  if (!pathExists(path)) {
+    return '{}';
+  }
+  const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
+  try {
+    const stat = fs.statSync(file.fd);
+    const buffer = new ArrayBuffer(stat.size);
+    fs.readSync(file.fd, buffer);
+    return utf8Decode(new Uint8Array(buffer));
+  } finally {
+    fs.closeSync(file);
+  }
 }
