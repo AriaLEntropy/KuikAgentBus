@@ -8,6 +8,12 @@ import { mapOf } from './DshJson';
 const HEX: string[] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'];
 const TAG_BYTES = 16;
 
+interface ArtifactCacheItem {
+  name: string;
+  size: number;
+  mtime: number;
+}
+
 function hexToBytes(hex: string): Uint8Array {
   const out = new Uint8Array(hex.length / 2);
   for (let i = 0; i < out.length; i++) {
@@ -270,6 +276,36 @@ export function protocolArtifactsCall(requestJson: string): string {
       fs.closeSync(f);
     }
     fs.renameSync(temp, path);
+    try {
+      const names = fs.listFileSync(dir);
+      const items: ArtifactCacheItem[] = [];
+      let total = 0;
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        if (name.endsWith('.tmp')) {
+          continue;
+        }
+        const stat = fs.statSync(`${dir}/${name}`);
+        items.push({ name: name, size: stat.size, mtime: stat.mtime });
+        total += stat.size;
+      }
+      // 上限与 shared 的 BUS_ARTIFACT_CACHE_LIMIT_BYTES 保持一致
+      const limit = 200 * 1024 * 1024;
+      if (total > limit) {
+        items.sort((a, b) => a.mtime - b.mtime);
+        for (let i = 0; i < items.length && total > limit; i++) {
+          if (items[i].name === fileName) {
+            continue;
+          }
+          try {
+            fs.unlinkSync(`${dir}/${items[i].name}`);
+            total -= items[i].size;
+          } catch (error) {
+          }
+        }
+      }
+    } catch (error) {
+    }
     return JSON.stringify({ path: path });
   }
   return JSON.stringify({ path: '' });
