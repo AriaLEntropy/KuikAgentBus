@@ -129,11 +129,13 @@ class RelayProtocolRuntimeTest {
         val host = ProtocolCrypto.x25519Generate()
         val transport = FakeTransport(host.privateKey, host.publicKey, "agent-1")
         val secrets = FakeSecrets()
+        val keepAlives = mutableListOf<Boolean>()
         val runtime = RelayProtocolRuntime(
             transport = transport,
             secrets = secrets,
             schedule = { _, action -> action() },
-            nativeCall = { method, _, callback, _ ->
+            nativeCall = { keep, method, _, callback, _ ->
+                keepAlives.add(keep)
                 if (method == "subscribe") {
                     val state = JSONObject().apply {
                         put("phase", "READY")
@@ -146,14 +148,15 @@ class RelayProtocolRuntimeTest {
             },
         )
 
-        runtime.handle("subscribe", null, {}, false)
+        runtime.handle(true, "subscribe", null, {}, false)
+        assertTrue(keepAlives.last())
 
         assertEquals("p1", secrets.stored?.pairId)
         assertTrue(transport.snapshotRequested)
         assertTrue(transport.socketUrl.startsWith("ws://relay.test/client/ws"))
         assertEquals("ct", transport.socketHeaders["Authorization"]?.removePrefix("Bearer "))
 
-        val home = (runtime.handle("busHome", null, null, true) as DshRelayLocalResult.Value).value
+        val home = (runtime.handle(false, "busHome", null, null, true) as DshRelayLocalResult.Value).value
         val homeJson = home?.optString("json").orEmpty()
         assertTrue(homeJson.contains("办公室电脑"), homeJson)
 
@@ -161,7 +164,7 @@ class RelayProtocolRuntimeTest {
         val params = JSONObject().apply {
             put("json", """{"id":"cmd1","agentId":"agent-1","type":"interrupt"}""")
         }
-        runtime.handle("busCommand", params.toString(), { ack ->
+        runtime.handle(false, "busCommand", params.toString(), { ack ->
             assertNotNull(ack)
             ackStatus = ack.optInt("status")
         }, false)

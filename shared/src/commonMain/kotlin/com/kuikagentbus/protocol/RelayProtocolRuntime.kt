@@ -64,7 +64,7 @@ class RelayProtocolRuntime(
     private val transport: RelayProtocolTransport,
     private val secrets: RelayProtocolSecretStore,
     private val schedule: (delayMs: Long, action: () -> Unit) -> Unit,
-    private val nativeCall: (method: String, params: String?, callback: ((JSONObject?) -> Unit)?, sync: Boolean) -> JSONObject?,
+    private val nativeCall: (keepCallbackAlive: Boolean, method: String, params: String?, callback: ((JSONObject?) -> Unit)?, sync: Boolean) -> JSONObject?,
     private val phoneName: String = "HarmonyOS",
     private val artifacts: RelayArtifactStore? = null,
 ) : DshRelayLocalHandler {
@@ -87,6 +87,7 @@ class RelayProtocolRuntime(
     }
 
     override fun handle(
+        keepCallbackAlive: Boolean,
         method: String,
         params: String?,
         callback: ((JSONObject?) -> Unit)?,
@@ -99,13 +100,13 @@ class RelayProtocolRuntime(
                 observeTunnel(state)
                 callback?.invoke(state)
             }
-            DshRelayLocalResult.Value(nativeCall(method, params, wrapped, false))
+            DshRelayLocalResult.Value(nativeCall(keepCallbackAlive, method, params, wrapped, false))
         }
 
         "forget" -> {
             clearProtocol()
             DshRelayLocalResult.Value(
-                nativeCall("forget", params, { ok ->
+                nativeCall(false, "forget", params, { ok ->
                     clearRuntime()
                     callback?.invoke(ok)
                 }, false),

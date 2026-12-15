@@ -136,8 +136,8 @@ internal actual fun installPlatformRelayRuntime(pager: Pager, relayModule: DshRe
             override fun clear() = bridge.secretsClear()
         },
         schedule = { delay, action -> bridge.schedule(delay, action) },
-        nativeCall = { method, params, callback, sync ->
-            val raw = relayModule.toNative(false, method, params, callback, sync).toString()
+        nativeCall = { keepCallbackAlive, method, params, callback, sync ->
+            val raw = relayModule.toNative(keepCallbackAlive, method, params, callback, sync).toString()
             if (sync) runCatching { JSONObject(raw) }.getOrNull() else null
         },
         artifacts = object : com.kuikagentbus.protocol.RelayArtifactStore {

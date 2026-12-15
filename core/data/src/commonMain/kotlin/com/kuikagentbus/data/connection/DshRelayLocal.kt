@@ -13,6 +13,7 @@ interface DshRelayLocalHandler {
      * Value 里的同步结果按原方法约定给 JSONObject（异步方法通过 callback 回传）。
      */
     fun handle(
+        keepCallbackAlive: Boolean,
         method: String,
         params: String?,
         callback: ((JSONObject?) -> Unit)?,

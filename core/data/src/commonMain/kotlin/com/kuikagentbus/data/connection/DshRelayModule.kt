@@ -315,7 +315,7 @@ class DshRelayModule : Module() {
     ): Any? {
         val local = DshRelayLocal.handler
         if (local != null) {
-            val result = local.handle(methodName, param as? String, callback, syncCall)
+            val result = local.handle(keepCallbackAlive, methodName, param as? String, callback, syncCall)
             if (result is DshRelayLocalResult.Value) {
                 return result.value
             }
