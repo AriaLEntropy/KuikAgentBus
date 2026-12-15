@@ -3,6 +3,7 @@ import { mapOf, moduleParams } from '../native/DshJson';
 import { scanRelayQr } from '../native/DshQrScan';
 import { DshRelayNativeState, DshRelayRuntime } from '../native/DshRelayRuntime';
 import { DshOhosContext, dshError, dshLog } from '../native/DshOhosContext';
+import { protocolCryptoCall } from '../native/DshProtocolNative';
 
 export class KRDshRelayModule extends KuiklyRenderBaseModule {
   static readonly MODULE_NAME = 'DshRelayModule';
@@ -36,6 +37,10 @@ export class KRDshRelayModule extends KuiklyRenderBaseModule {
       case 'subscribe':
         this.listen(callback);
         return null;
+      case 'protocolCrypto': {
+        const raw = typeof params === 'string' ? params : JSON.stringify(moduleParams(params as Object));
+        return protocolCryptoCall(raw);
+      }
       default:
         void moduleParams(params as Object);
         return null;
