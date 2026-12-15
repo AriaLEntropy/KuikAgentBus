@@ -39,6 +39,14 @@ data class RelayStoredProtocol(
     val agentId: String = "",
 )
 
+interface RelayArtifactStore {
+    /** 命中缓存返回本机路径并刷新访问时间；没有返回 null */
+    fun cached(fileName: String): String?
+
+    /** 落盘成功返回本机路径，失败返回 null */
+    fun write(fileName: String, bytes: ByteArray): String?
+}
+
 interface RelayProtocolSecretStore {
     fun load(): RelayStoredProtocol?
     fun save(credentials: RelayStoredProtocol)
@@ -58,6 +66,7 @@ class RelayProtocolRuntime(
     private val schedule: (delayMs: Long, action: () -> Unit) -> Unit,
     private val nativeCall: (method: String, params: String?, callback: ((JSONObject?) -> Unit)?, sync: Boolean) -> JSONObject?,
     private val phoneName: String = "HarmonyOS",
+    private val artifacts: RelayArtifactStore? = null,
 ) : DshRelayLocalHandler {
     private var credentials: RelayStoredProtocol? = null
     private var groupKey: ByteArray? = null
@@ -191,12 +200,18 @@ class RelayProtocolRuntime(
         }
 
         "busFetchArtifact" -> {
-            callback?.invoke(obj("state" to "offline", "reason" to "not_wired"))
+            val args = jsonParams(params)
+            fetchArtifact(args.optString("artifactId"), args.optString("contentType")) { fields ->
+                callback?.invoke(JSONObject().apply { fields.forEach { (k, v) -> put(k, v) } })
+            }
             DshRelayLocalResult.Value(null)
         }
 
         "busUploadArtifact" -> {
-            callback?.invoke(obj("state" to "offline", "reason" to "not_wired"))
+            val args = jsonParams(params)
+            uploadArtifact(args.optString("dataBase64"), args.optString("contentType"), args.optString("name")) { fields ->
+                callback?.invoke(JSONObject().apply { fields.forEach { (k, v) -> put(k, v) } })
+            }
             DshRelayLocalResult.Value(null)
         }
 
@@ -425,6 +440,95 @@ class RelayProtocolRuntime(
             return
         }
         tunnelHttp("POST", path, "{}") { status, _ -> callback?.invoke(obj("status" to status)) }
+    }
+
+    private fun fetchArtifact(artifactId: String, contentType: String, onDone: (Map<String, Any?>) -> Unit) {
+        if (!busArtifactIdUsable(artifactId)) {
+            onDone(mapOf("state" to "failed", "reason" to "artifact_id"))
+            return
+        }
+        val creds = credentials
+        val key = groupKey
+        val store = artifacts
+        if (creds == null || key == null || creds.agentId.isBlank() || store == null) {
+            onDone(mapOf("state" to "offline"))
+            return
+        }
+        val fileName = busArtifactFileName(artifactId, contentType)
+        store.cached(fileName)?.let { path ->
+            if (path.isNotEmpty()) {
+                onDone(mapOf("state" to "ready", "path" to path))
+                return
+            }
+        }
+        val url = "${creds.relay.trimEnd('/')}/client/artifacts/${creds.agentId}/$artifactId"
+        transport.http("GET", url, authHeaders(creds), null) { status, body ->
+            when (status) {
+                404 -> onDone(mapOf("state" to "not_found"))
+                200 -> {
+                    val bytes = runCatching {
+                        ProtocolSealing.openRaw(key, ProtocolSealing.decode(body.trim()), "artifact:${creds.agentId}:$artifactId")
+                    }.getOrNull()
+                    if (bytes == null) {
+                        onDone(mapOf("state" to "failed", "reason" to "artifact_decrypt"))
+                    } else {
+                        val path = store.write(fileName, bytes)
+                        onDone(if (path.isNullOrEmpty()) mapOf("state" to "failed", "reason" to "write") else mapOf("state" to "ready", "path" to path))
+                    }
+                }
+                else -> onDone(mapOf("state" to "failed", "reason" to "http_$status"))
+            }
+        }
+    }
+
+    @OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
+    private fun uploadArtifact(rawBase64: String, contentType: String, name: String, onDone: (Map<String, Any?>) -> Unit) {
+        val creds = credentials
+        val key = groupKey
+        if (creds == null || key == null || creds.agentId.isBlank()) {
+            onDone(mapOf("state" to "offline"))
+            return
+        }
+        val bytes = runCatching { kotlin.io.encoding.Base64.decode(rawBase64.substringAfterLast(',')) }.getOrNull()
+        if (bytes == null || bytes.isEmpty()) {
+            onDone(mapOf("state" to "rejected", "reason" to "empty_bytes"))
+            return
+        }
+        val isImage = busUploadContentTypeAllowed(contentType)
+        if (!isImage && !busUploadFileTypeAllowed(contentType)) {
+            onDone(mapOf("state" to "rejected", "reason" to "unsupported_media_type"))
+            return
+        }
+        if (!isImage && name.isBlank()) {
+            onDone(mapOf("state" to "rejected", "reason" to "invalid_filename"))
+            return
+        }
+        if (!busUploadSizeAllowed(bytes.size.toLong())) {
+            onDone(mapOf("state" to "rejected", "reason" to "too_large"))
+            return
+        }
+        val artifactId = busBase64Url(ProtocolCrypto.randomBytes(BUS_UPLOAD_ID_BYTES))
+        if (!busArtifactIdUsable(artifactId)) {
+            onDone(mapOf("state" to "rejected", "reason" to "invalid_artifact_id"))
+            return
+        }
+        val sealed = runCatching {
+            ProtocolSealing.encode(ProtocolSealing.sealRaw(key, bytes, "artifact:${creds.agentId}:$artifactId"))
+        }.getOrNull()
+        if (sealed == null) {
+            onDone(mapOf("state" to "failed", "reason" to "artifact_seal"))
+            return
+        }
+        val url = "${creds.relay.trimEnd('/')}/client/uploads/${creds.agentId}/$artifactId"
+        transport.http("PUT", url, authHeaders(creds) + ("content-type" to "application/octet-stream"), sealed) { status, _ ->
+            when (status) {
+                201 -> onDone(mapOf("state" to "uploaded", "artifactId" to artifactId, "size" to bytes.size.toString()))
+                413 -> onDone(mapOf("state" to "rejected", "reason" to "too_large"))
+                415 -> onDone(mapOf("state" to "rejected", "reason" to "unsupported_media_type"))
+                400 -> onDone(mapOf("state" to "rejected", "reason" to "invalid_artifact_id"))
+                else -> onDone(mapOf("state" to "failed", "reason" to "http_$status"))
+            }
+        }
     }
 
     private fun clearProtocol() {

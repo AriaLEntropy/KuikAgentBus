@@ -3,7 +3,7 @@ import { mapOf, moduleParams } from '../native/DshJson';
 import { scanRelayQr } from '../native/DshQrScan';
 import { DshRelayNativeState, DshRelayRuntime } from '../native/DshRelayRuntime';
 import { DshOhosContext, dshError, dshLog } from '../native/DshOhosContext';
-import { protocolCryptoCall, protocolHttpCall, protocolSecretsCall } from '../native/DshProtocolNative';
+import { protocolArtifactsCall, protocolCryptoCall, protocolHttpCall, protocolSecretsCall } from '../native/DshProtocolNative';
 import { webSocket } from '@kit.NetworkKit';
 import { callbackHasError, webSocketText } from '../native/DshBytes';
 
@@ -47,6 +47,10 @@ export class KRDshRelayModule extends KuiklyRenderBaseModule {
       case 'protocolSecrets': {
         const raw = typeof params === 'string' ? params : JSON.stringify(moduleParams(params as Object));
         return protocolSecretsCall(raw);
+      }
+      case 'protocolArtifacts': {
+        const raw = typeof params === 'string' ? params : JSON.stringify(moduleParams(params as Object));
+        return protocolArtifactsCall(raw);
       }
       case 'protocolHttp': {
         const raw = typeof params === 'string' ? params : JSON.stringify(moduleParams(params as Object));

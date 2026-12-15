@@ -19,6 +19,8 @@ interface OhosRelayBridge {
     fun secretsSave(credentials: RelayStoredProtocol)
     fun secretsClear()
     fun schedule(delayMs: Long, action: () -> Unit)
+    fun artifactCached(fileName: String): String?
+    fun artifactWrite(fileName: String, bytesHex: String): String?
 }
 
 object OhosRelayPlatform {

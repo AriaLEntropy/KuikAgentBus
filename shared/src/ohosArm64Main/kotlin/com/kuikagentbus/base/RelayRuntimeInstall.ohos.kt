@@ -105,6 +105,20 @@ internal actual fun installPlatformRelayRuntime(pager: Pager, relayModule: DshRe
         override fun schedule(delayMs: Long, action: () -> Unit) {
             setTimeout(pager.pagerId, delayMs.toInt()) { action() }
         }
+
+        override fun artifactCached(fileName: String): String? {
+            val request = JSONObject().apply { put("op", "cached"); put("fileName", fileName) }
+            val raw = relayModule.toNative(false, "protocolArtifacts", request.toString(), null, true).toString()
+            val result = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            return result.optString("path").takeIf { it.isNotEmpty() }
+        }
+
+        override fun artifactWrite(fileName: String, bytesHex: String): String? {
+            val request = JSONObject().apply { put("op", "write"); put("fileName", fileName); put("bytes", bytesHex) }
+            val raw = relayModule.toNative(false, "protocolArtifacts", request.toString(), null, true).toString()
+            val result = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            return result.optString("path").takeIf { it.isNotEmpty() }
+        }
     }
     OhosRelayPlatform.bridge = bridge
     val transport = object : RelayProtocolTransport {
@@ -125,6 +139,11 @@ internal actual fun installPlatformRelayRuntime(pager: Pager, relayModule: DshRe
         nativeCall = { method, params, callback, sync ->
             val raw = relayModule.toNative(false, method, params, callback, sync).toString()
             if (sync) runCatching { JSONObject(raw) }.getOrNull() else null
+        },
+        artifacts = object : com.kuikagentbus.protocol.RelayArtifactStore {
+            override fun cached(fileName: String): String? = bridge.artifactCached(fileName)
+            override fun write(fileName: String, bytes: ByteArray): String? =
+                bridge.artifactWrite(fileName, com.kuikagentbus.protocol.bytesToHex(bytes))
         },
     )
     DshRelayLocal.handler = runtime

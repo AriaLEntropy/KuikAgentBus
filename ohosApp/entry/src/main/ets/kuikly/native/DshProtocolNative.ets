@@ -169,7 +169,30 @@ export function protocolHttpCall(requestJson: string, done: (result: Record<stri
 }
 
 function secretsPath(): string {
-  return `${DshOhosContext.filesDir()}/protocol-secrets.json`;
+  return `${DshOhosContext.filesDir()}/protocol-secrets.bin`;
+}
+
+function secretsKeyHex(): string {
+  const keyPath = `${DshOhosContext.filesDir()}/protocol-secrets.key`;
+  if (pathExists(keyPath)) {
+    const f = fs.openSync(keyPath, fs.OpenMode.READ_ONLY);
+    try {
+      const stat = fs.statSync(f.fd);
+      const buf = new ArrayBuffer(stat.size);
+      fs.readSync(f.fd, buf);
+      return utf8Decode(new Uint8Array(buf));
+    } finally {
+      fs.closeSync(f);
+    }
+  }
+  const key = bytesToHex(cryptoFramework.createRandom().generateRandomSync(32).data);
+  const f = fs.openSync(keyPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+  try {
+    fs.writeSync(f.fd, toArrayBuffer(utf8Encode(key)));
+  } finally {
+    fs.closeSync(f);
+  }
+  return key;
 }
 
 export function protocolSecretsCall(requestJson: string): string {
@@ -177,9 +200,13 @@ export function protocolSecretsCall(requestJson: string): string {
   const op = `${req['op'] ?? ''}`;
   const path = secretsPath();
   if (op === 'save') {
+    const key = secretsKeyHex();
+    const nonce = bytesToHex(cryptoFramework.createRandom().generateRandomSync(12).data);
+    const sealedReq = JSON.stringify({ op: 'aesSeal', key: key, nonce: nonce, plain: bytesToHex(utf8Encode(JSON.stringify(req))), aad: '' });
+    const sealed = JSON.parse(protocolCryptoCall(sealedReq)) as Record<string, Object>;
     const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
     try {
-      fs.writeSync(file.fd, toArrayBuffer(utf8Encode(JSON.stringify(req))));
+      fs.writeSync(file.fd, toArrayBuffer(utf8Encode(JSON.stringify({ nonce: nonce, sealed: `${sealed['value'] ?? ''}` }))));
     } finally {
       fs.closeSync(file);
     }
@@ -197,13 +224,53 @@ export function protocolSecretsCall(requestJson: string): string {
   if (!pathExists(path)) {
     return '{}';
   }
-  const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
+  const f = fs.openSync(path, fs.OpenMode.READ_ONLY);
+  let text = '';
   try {
-    const stat = fs.statSync(file.fd);
-    const buffer = new ArrayBuffer(stat.size);
-    fs.readSync(file.fd, buffer);
-    return utf8Decode(new Uint8Array(buffer));
+    const stat = fs.statSync(f.fd);
+    const buf = new ArrayBuffer(stat.size);
+    fs.readSync(f.fd, buf);
+    text = utf8Decode(new Uint8Array(buf));
   } finally {
-    fs.closeSync(file);
+    fs.closeSync(f);
   }
+  const outer = JSON.parse(text) as Record<string, Object>;
+  const openReq = JSON.stringify({ op: 'aesOpen', key: secretsKeyHex(), nonce: `${outer['nonce'] ?? ''}`, body: `${outer['sealed'] ?? ''}`, aad: '' });
+  const opened = JSON.parse(protocolCryptoCall(openReq)) as Record<string, Object>;
+  return utf8Decode(hexToBytes(`${opened['value'] ?? ''}`));
+}
+
+export function protocolArtifactsCall(requestJson: string): string {
+  const req = JSON.parse(requestJson) as Record<string, Object>;
+  const op = `${req['op'] ?? ''}`;
+  const dir = `${DshOhosContext.filesDir()}/bus-artifacts`;
+  if (!pathExists(dir)) {
+    fs.mkdirSync(dir, true);
+  }
+  const fileName = `${req['fileName'] ?? ''}`;
+  if (fileName.length === 0 || fileName.indexOf('/') >= 0 || fileName.indexOf('..') >= 0) {
+    return JSON.stringify({ path: '' });
+  }
+  const path = `${dir}/${fileName}`;
+  if (op === 'cached') {
+    if (pathExists(path)) {
+      const stat = fs.statSync(path);
+      if (stat.size > 0) {
+        return JSON.stringify({ path: path });
+      }
+    }
+    return JSON.stringify({ path: '' });
+  }
+  if (op === 'write') {
+    const temp = `${path}.tmp`;
+    const f = fs.openSync(temp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(f.fd, toArrayBuffer(hexToBytes(`${req['bytes'] ?? ''}`)));
+    } finally {
+      fs.closeSync(f);
+    }
+    fs.renameSync(temp, path);
+    return JSON.stringify({ path: path });
+  }
+  return JSON.stringify({ path: '' });
 }
