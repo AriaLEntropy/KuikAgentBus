@@ -3,6 +3,7 @@ package com.kuikagentbus.protocol
 import com.kuikagentbus.data.connection.DshRelayLocalResult
 import com.tencent.kuikly.core.nvi.serialization.json.JSONObject
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -24,6 +25,8 @@ class RelayProtocolRuntimeTest {
         var commandBody = ""
         var socketUrl = ""
         var socketHeaders: Map<String, String> = emptyMap()
+        var lastUploadBody = ""
+        var artifactPlain: ByteArray? = null
 
         override fun http(
             method: String,
@@ -57,6 +60,29 @@ class RelayProtocolRuntimeTest {
                 url.endsWith("/client/commands") -> {
                     commandBody = body.orEmpty()
                     onResult(202, """{"accepted":true}""")
+                }
+                url.endsWith("/pair/clients") -> {
+                    val sealedName = ProtocolSealer(groupKey!!).seal(JsonPrimitive("小王的手机"), "client")
+                    onResult(200, """{"clients":[{"id":"c1","current":true,"sealedName":"$sealedName"}]}""")
+                }
+                url.endsWith("/pair/clients/c1") -> onResult(204, "")
+                url.endsWith("/pair/revoke") -> onResult(200, "{}")
+                url.contains("/client/artifacts/") -> {
+                    val id = url.substringAfterLast('/')
+                    if (id == "missingmissingmissin") {
+                        onResult(404, "{}")
+                    } else {
+                        val plain = "artifact-bytes".encodeToByteArray()
+                        artifactPlain = plain
+                        val sealedArtifact = ProtocolSealing.encode(
+                            ProtocolSealing.sealRaw(groupKey!!, plain, "artifact:$agentId:$id"),
+                        )
+                        onResult(200, sealedArtifact)
+                    }
+                }
+                url.contains("/client/uploads/") -> {
+                    lastUploadBody = body.orEmpty()
+                    onResult(201, "{}")
                 }
                 else -> onResult(404, "{}")
             }
@@ -171,5 +197,89 @@ class RelayProtocolRuntimeTest {
         assertEquals(202, ackStatus)
         assertTrue(transport.commandBody.contains("\"sealed\""))
         assertTrue(!transport.commandBody.contains("interrupt"))
+    }
+
+    private class FakeArtifacts : RelayArtifactStore {
+        val files = mutableMapOf<String, Pair<String, ByteArray>>()
+        override fun cached(fileName: String): String? = files[fileName]?.first
+        override fun write(fileName: String, bytes: ByteArray): String? {
+            files[fileName] = "/cache/$fileName" to bytes
+            return "/cache/$fileName"
+        }
+    }
+
+    @Test
+    fun devices_artifacts_and_notify_work_over_the_protocol_relay() {
+        val host = ProtocolCrypto.x25519Generate()
+        val transport = FakeTransport(host.privateKey, host.publicKey, "agent-1")
+        val secrets = FakeSecrets()
+        val artifacts = FakeArtifacts()
+        var socket: ((String) -> Unit)? = null
+        val creds = RelayStoredProtocol(
+            relay = "http://relay.test",
+            pairId = "p1",
+            clientToken = "ct",
+            groupKeyBase64 = busBase64Url(ProtocolCrypto.randomBytes(32)),
+            agentId = "agent-1",
+        )
+        secrets.stored = creds
+        transport.groupKey = ProtocolSealing.decode(creds.groupKeyBase64)
+        val reloaded = RelayProtocolRuntime(
+            transport = object : RelayProtocolTransport by transport {
+                override fun openSocket(
+                    url: String,
+                    headers: Map<String, String>,
+                    onOpen: () -> Unit,
+                    onFrame: (String) -> Unit,
+                    onFailure: (String) -> Unit,
+                ): RelayProtocolSocket {
+                    socket = onFrame
+                    return transport.openSocket(url, headers, onOpen, onFrame, onFailure)
+                }
+            },
+            secrets = secrets,
+            schedule = { _, action -> action() },
+            nativeCall = { _, method, _, callback, _ ->
+                if (method == "subscribe") {
+                    callback?.invoke(JSONObject().apply {
+                        put("phase", "READY")
+                        put("localPort", 9999)
+                        put("localToken", "tunnel-token")
+                    })
+                }
+                null
+            },
+            artifacts = artifacts,
+        )
+        val rt = reloaded
+        rt.handle(true, "subscribe", null, {}, false)
+        assertTrue(artifacts.files.values.any { it.second.decodeToString() == "artifact-bytes" }.not())
+
+        var clients = ""
+        rt.handle(false, "pairClients", null, { res -> clients = res?.optString("json").orEmpty() }, false)
+        assertTrue(clients.contains("小王的手机"), clients)
+
+        var removed = -1
+        rt.handle(false, "pairRemoveClient", JSONObject().apply { put("clientId", "c1") }.toString(), { res -> removed = res?.optInt("status") ?: -1 }, false)
+        assertEquals(204, removed)
+
+        var fetchState = ""
+        rt.handle(false, "busFetchArtifact", JSONObject().apply { put("artifactId", "a".repeat(22)); put("contentType", "image/png") }.toString(), { res ->
+            fetchState = res?.optString("state").orEmpty()
+            assertTrue(res?.optString("path").orEmpty().startsWith("/cache/"))
+        }, false)
+        assertEquals("ready", fetchState)
+
+        var uploadState = ""
+        rt.handle(false, "busUploadArtifact", JSONObject().apply {
+            put("dataBase64", "aGVsbG8=")
+            put("contentType", "image/png")
+        }.toString(), { res -> uploadState = res?.optString("state").orEmpty() }, false)
+        assertEquals("uploaded", uploadState)
+        assertTrue(transport.lastUploadBody.isNotBlank())
+
+        socket?.invoke("""{"type":"event","event":{"kind":"notify","notify":{"title":"构建完成","body":"任务好了"}}}""")
+        val notify = (rt.handle(false, "busTakeNotify", null, null, true) as DshRelayLocalResult.Value).value?.optString("json").orEmpty()
+        assertTrue(notify.contains("构建完成"), notify)
     }
 }
